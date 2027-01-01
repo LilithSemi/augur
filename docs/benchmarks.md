@@ -9,13 +9,13 @@ drafts need it. Other temperatures write slower.
 
 ### Qwen3.8-Flash-Next
 
-One user, 8 different questions of each size, 512 answer tokens, 4 drafts, on 2026-12-31.
+One user, 8 different questions of each size, 512 answer tokens, 4 drafts, on 2027-01-01.
 
 | Prompt | Reading | First token | Writing |
 | ------ | ------- | ----------- | ------- |
-| about 30 tokens | | 0.18 s | 78.5 |
-| about 900 tokens | 766 | 1.19 s | 77.2 |
-| about 8,000 tokens | 528 | 15.2 s | 74.3 |
+| about 30 tokens | | 0.15 s | 83.4 |
+| about 900 tokens | 1,052 | 0.87 s | 82.4 |
+| about 8,000 tokens | 657 | 12.2 s | 80.3 |
 
 ```sh
 augur serve -m DIR --compute tenstorrent --cards 0,1,2,3 -t 16 --slots 1 \

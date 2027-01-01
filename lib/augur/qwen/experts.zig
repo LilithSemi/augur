@@ -12,6 +12,8 @@ const loader = @import("loader.zig");
 const kernel = @import("kernel.zig");
 const vector = @import("../vector.zig");
 const tensix = @import("../tensix.zig");
+const card_hyper = @import("card_hyper.zig");
+const profile = @import("../profile.zig");
 
 const Vec = kernel.Vec;
 const lanes = kernel.lanes;
@@ -74,6 +76,18 @@ pub const Census = struct {
         for (plan.groups[0..plan.group_count]) |g| {
             entry.jobs += (g.count + 31) / 32;
             entry.largest = @max(entry.largest, g.count);
+        }
+        self.entries[self.count] = entry;
+        self.count += 1;
+    }
+
+    /// The last group is the shared expert.
+    fn addGroups(self: *Census, groups: []const tensix.Group, rows: usize) void {
+        if (self.count == self.entries.len) return;
+        var entry: Entry = .{ .rows = @intCast(rows), .groups = @intCast(groups.len - 1), .jobs = 0, .largest = 0 };
+        for (groups, 1..) |g, number| {
+            entry.jobs += @intCast((g.members.len + 31) / 32);
+            if (number != groups.len) entry.largest = @max(entry.largest, @as(u32, @intCast(g.members.len)));
         }
         self.entries[self.count] = entry;
         self.count += 1;
@@ -401,6 +415,140 @@ fn cardExperts(
         std.log.err("Tenstorrent card: {t}", .{err});
         return error.Malformed;
     };
+}
+
+/// The parts of `stepCards`, in order.
+pub const SlabPart = enum { route, choose, plan, sum };
+
+/// The rows of each routed expert in the call of `stepCards` with the number `call`.
+pub const Counts = struct { call: usize, experts: u32 = 0, rows: [512]u16 = @splat(0) };
+
+/// What `stepCards` needs beside the scores and the choices of `Batch`, which the other calls also use.
+pub const SlabBatch = struct {
+    /// `[row][slot]`. The slot after the choices is the shared expert.
+    weights: [][]f32,
+    members: []tensix.Member,
+    groups: []tensix.Group,
+    /// Where the members of each expert start.
+    starts: []u32,
+    spent: [@typeInfo(SlabPart).@"enum".field_names.len]u64 = @splat(0),
+    calls: usize = 0,
+    /// The calls with these numbers leave their counts here.
+    counts: []Counts = &.{},
+
+    pub fn alloc(gpa: std.mem.Allocator, shape: Shape, width: usize) Error!SlabBatch {
+        if (width == 0 or width > max_slab or !shape.valid()) return error.Malformed;
+        const slots = @as(usize, shape.experts.per_token) + 1;
+        const weights = try Batch.rows(f32, gpa, width, slots);
+        errdefer Batch.freeRows(f32, gpa, weights);
+        const members = try gpa.alloc(tensix.Member, width * slots);
+        errdefer gpa.free(members);
+        const groups = try gpa.alloc(tensix.Group, @as(usize, shape.experts.count) + 1);
+        errdefer gpa.free(groups);
+        return .{ .weights = weights, .members = members, .groups = groups, .starts = try gpa.alloc(u32, groups.len) };
+    }
+
+    pub fn free(self: *SlabBatch, gpa: std.mem.Allocator) void {
+        gpa.free(self.starts);
+        gpa.free(self.groups);
+        gpa.free(self.members);
+        Batch.freeRows(f32, gpa, self.weights);
+        self.* = undefined;
+    }
+
+    /// The experts that at least one row chose, by number, each with its rows in order, and then the
+    /// shared expert with all rows.
+    fn plan(self: *SlabBatch, choices: []const []const ops.Choice) []const tensix.Group {
+        const experts = self.groups.len - 1;
+        const starts = self.starts;
+        @memset(starts, 0);
+        for (choices) |list| for (list) |c| {
+            starts[c.id + 1] += 1;
+        };
+        var used: usize = 0;
+        for (0..experts) |e| {
+            const count = starts[e + 1];
+            starts[e + 1] += starts[e];
+            if (count == 0) continue;
+            self.groups[used] = .{ .expert = e, .members = self.members[starts[e]..][0..count] };
+            used += 1;
+        }
+        const shared = self.members[starts[experts]..][0..choices.len];
+        for (choices, shared, 0..) |list, *last, t| {
+            for (list, 0..) |c, k| {
+                self.members[starts[c.id]] = .{ .token = @intCast(t), .slot = @intCast(k) };
+                starts[c.id] += 1;
+            }
+            last.* = .{ .token = @intCast(t), .slot = @intCast(list.len) };
+        }
+        self.groups[used] = .{ .expert = experts, .members = shared };
+        return self.groups[0 .. used + 1];
+    }
+
+    fn note(self: *SlabBatch, routed: []const tensix.Group) void {
+        for (self.counts) |*c| if (c.call == self.calls and self.groups.len - 1 <= c.rows.len) {
+            c.experts = @intCast(self.groups.len - 1);
+            for (routed) |g| c.rows[g.expert] = @intCast(g.members.len);
+        };
+        self.calls += 1;
+    }
+
+    fn lap(self: *SlabBatch, part: SlabPart, at: *u64) void {
+        const now = profile.now();
+        self.spent[@backingInt(part)] += now - at.*;
+        at.* = now;
+    }
+};
+
+/// The choice of each row from its router scores, and the factor of each slot.
+const Choosing = struct {
+    w: *const loader.ExpertsWeights,
+    batch: *Batch,
+    weights: []const []f32,
+    cards: card_hyper.CardHyper,
+
+    /// The same choice and the same weights as `Rows.route` makes. The softmax does not change the
+    /// order of the scores, and its sum falls out of the weights, so only the chosen ones need it.
+    fn range(ctx: *anyopaque, first: usize, last: usize, _: usize) void {
+        const self: *const Choosing = @ptrCast(@alignCast(ctx));
+        const b = self.batch;
+        for (first..last) |t| {
+            const picked = pick(b.choices[t], b.logits[t]);
+            const peak = picked[0].weight;
+            var kept: f32 = 0;
+            for (picked) |*c| {
+                c.weight = vector.exp(@splat(c.weight - peak))[0];
+                kept += c.weight;
+            }
+            const weights = self.weights[t];
+            for (picked, weights[0..picked.len]) |*c, *to| {
+                c.weight /= kept;
+                to.* = c.weight;
+            }
+            weights[picked.len] = kernel.sigmoid(self.cards.vtable.experts.?.dot(self.cards.ctx, t, self.w.shared_scale));
+        }
+    }
+};
+
+/// `stepRows` for a slab whose block inputs are on the cards, where the last step left them. The host
+/// chooses the experts and adds their results while the cards work.
+pub fn stepCards(exec: *const Context, batch: *Batch, slab: *SlabBatch, cards: card_hyper.CardHyper, w: *const loader.ExpertsWeights, outs: []const []f32) Error!void {
+    const n = outs.len;
+    const table = cards.vtable.experts orelse return error.Malformed;
+    if (n == 0 or n > batch.width or n > slab.weights.len) return error.Malformed;
+    for (outs) |o| if (o.len != batch.shape.hidden) return error.Malformed;
+    var at = profile.now();
+    try table.route(cards.ctx, exec, w, batch.logits[0..n]);
+    slab.lap(.route, &at);
+    var work: Choosing = .{ .w = w, .batch = batch, .weights = slab.weights, .cards = cards };
+    exec.run(n, n, &work, Choosing.range);
+    slab.lap(.choose, &at);
+    const groups = slab.plan(batch.choices[0..n]);
+    if (batch.census) |census| census.addGroups(groups, n);
+    slab.note(groups[0 .. groups.len - 1]);
+    slab.lap(.plan, &at);
+    try table.sum(cards.ctx, exec, .{ .w = w, .groups = groups, .weights = slab.weights[0..n], .outs = outs });
+    slab.lap(.sum, &at);
 }
 
 /// One token in each row. Every row is independent. Two calls of `projectBatchMany`: the router

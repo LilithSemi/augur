@@ -6,6 +6,7 @@ const augur_weights = @import("augur-weights");
 const Context = @import("Context.zig").Context;
 const kernel = @import("qwen/kernel.zig");
 const card_hyper = @import("qwen/card_hyper.zig");
+const loader = @import("qwen/loader.zig");
 const delta_net = @import("qwen/delta_net.zig");
 
 const Tensor = augur_weights.Tensor;
@@ -22,6 +23,7 @@ pub const HyperShape = engine.HyperShape;
 pub const HyperSource = engine.HyperSource;
 pub const DeltaSource = engine.DeltaSource;
 pub const DeltaStats = engine.DeltaStats;
+pub const SlabExpertStats = engine.SlabExpertStats;
 
 /// The rows of a slab of hyper connections that one card takes.
 pub const hyper_card_rows = 64;
@@ -145,6 +147,12 @@ pub const Tensix = struct {
     slab: ?Engine.Slab = null,
     /// The slabs of hyper connections that were opened.
     slabs: u64 = 0,
+    /// Let the experts of a slab take the block inputs from where the cards put them. Each router needs
+    /// the layout `both`. Set it before `cardHyper`.
+    slab_experts: bool = false,
+    /// The tiles that share an expert job of 32 rows then, 1, 2, 5 or 10.
+    expert_parts: u32 = 1,
+    slab_table: card_hyper.CardHyper.VTable = undefined,
 
     pub fn open(gpa: std.mem.Allocator, io: std.Io, options: Options) !*Tensix {
         const self = try gpa.create(Tensix);
@@ -224,14 +232,21 @@ pub const Tensix = struct {
         self.deltas = try self.engine.loadDelta(sources, .{ .threads = threads });
     }
 
-    /// The hyper connections of `addHyper`, or null without them. It has the delta nets of `addDelta`.
+    /// The hyper connections of `addHyper`, or null without them. It has the delta nets of `addDelta`,
+    /// and the experts with `slab_experts`.
     pub fn cardHyper(self: *Tensix) ?card_hyper.CardHyper {
         if (self.connections == null) return null;
-        return .{ .ctx = self, .vtable = if (self.deltas != null) &delta_vtable else &hyper_vtable, .most_rows = hyper_card_rows * self.cards };
+        self.slab_table = .{
+            .open = openSlab,
+            .step = stepSlab,
+            .close = closeSlab,
+            .delta = if (self.deltas != null) deltaSlab else null,
+            .experts = if (self.slab_experts) &slab_functions else null,
+        };
+        return .{ .ctx = self, .vtable = &self.slab_table, .most_rows = hyper_card_rows * self.cards };
     }
 
-    const hyper_vtable: card_hyper.CardHyper.VTable = .{ .open = openSlab, .step = stepSlab, .close = closeSlab };
-    const delta_vtable: card_hyper.CardHyper.VTable = .{ .open = openSlab, .step = stepSlab, .close = closeSlab, .delta = deltaSlab };
+    const slab_functions: card_hyper.Experts = .{ .route = routeSlab, .dot = dotSlab, .sum = sumSlab };
 
     fn openSlab(ctx: *anyopaque, rows: usize) card_hyper.Error!void {
         const self: *Tensix = @ptrCast(@alignCast(ctx));
@@ -256,6 +271,31 @@ pub const Tensix = struct {
         const slab = if (self.slab) |*s| s else return error.Malformed;
         slab.delta(call(exec), deltaStep(self.deltas.?, todo)) catch |err| {
             std.log.err("Tenstorrent card, delta net {d}: {t}", .{ todo.index, err });
+            return error.Malformed;
+        };
+    }
+
+    fn routeSlab(ctx: *anyopaque, exec: *const Context, w: *const loader.ExpertsWeights, scores: []const []f32) card_hyper.Error!void {
+        const self: *Tensix = @ptrCast(@alignCast(ctx));
+        const slab = if (self.slab) |*s| s else return error.Malformed;
+        const router = self.matrices.get(@intFromPtr(w.router.data.ptr)) orelse return error.Malformed;
+        slab.route(call(exec), router.matrix, scores) catch |err| {
+            std.log.err("Tenstorrent card, the router of a slab: {t}", .{err});
+            return error.Malformed;
+        };
+    }
+
+    fn dotSlab(ctx: *anyopaque, row: usize, with: []const f32) f32 {
+        const self: *Tensix = @ptrCast(@alignCast(ctx));
+        return kernel.dotBf16(self.slab.?.xRow(row).?, with);
+    }
+
+    fn sumSlab(ctx: *anyopaque, exec: *const Context, todo: card_hyper.Sums) card_hyper.Error!void {
+        const self: *Tensix = @ptrCast(@alignCast(ctx));
+        const slab = if (self.slab) |*s| s else return error.Malformed;
+        const set = self.layers.get(todo.w.cardKey()) orelse return error.Malformed;
+        slab.experts(call(exec), .{ .set = set, .groups = todo.groups, .weights = todo.weights, .outs = todo.outs, .parts = self.expert_parts }) catch |err| {
+            std.log.err("Tenstorrent card, the experts of a slab: {t}", .{err});
             return error.Malformed;
         };
     }
@@ -437,9 +477,13 @@ test "the cards have delta nets only after they were put there" {
     t.cards = 4;
     t.connections = null;
     t.deltas = null;
+    t.slab_experts = false;
     try std.testing.expect(t.cardHyper() == null);
     t.connections = @fromBackingInt(0);
     try std.testing.expect(!t.cardHyper().?.hasDeltas());
+    try std.testing.expect(t.cardHyper().?.vtable.experts == null);
+    t.slab_experts = true;
+    try std.testing.expect(t.cardHyper().?.vtable.experts != null);
     t.deltas = @fromBackingInt(0);
     try std.testing.expect(t.cardHyper().?.hasDeltas());
     try std.testing.expectEqual(256, t.cardHyper().?.most_rows);

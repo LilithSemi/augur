@@ -1,9 +1,11 @@
 //! The hyper connections of a slab on the cards, which hold the residual while the slab is open, and
-//! the delta nets of its layers.
+//! the delta nets and the experts of its layers, which take the block inputs from there.
 //! `forward` sees only these functions, so a test can stand in for the cards.
 
 const Context = @import("../Context.zig").Context;
 const delta_net = @import("delta_net.zig");
+const loader = @import("loader.zig");
+const tensix = @import("../tensix.zig");
 
 pub const Error = error{Malformed};
 
@@ -35,6 +37,27 @@ pub const Delta = struct {
     store: ?*delta_net.State = null,
 };
 
+/// The experts of a block for the block inputs of the last step.
+pub const Sums = struct {
+    w: *const loader.ExpertsWeights,
+    /// The rows of each expert. The shared one has the number after the last expert.
+    groups: []const tensix.Group,
+    /// `weights[t][slot]` is the factor of the expert that row `t` has in this slot.
+    weights: []const []const f32,
+    /// `outs[t]` gets the weighted sum of the results of row `t`.
+    outs: []const []f32,
+};
+
+/// The functions for the experts. All work on the block inputs of the last step, which was a read.
+pub const Experts = struct {
+    /// `scores[t]` gets the product of the router and the block input of row `t`.
+    route: *const fn (ctx: *anyopaque, exec: *const Context, w: *const loader.ExpertsWeights, scores: []const []f32) Error!void,
+    /// The dot product of the block input of row `row` and `with`, after `route`. Threads can call it at
+    /// the same time.
+    dot: *const fn (ctx: *anyopaque, row: usize, with: []const f32) f32,
+    sum: *const fn (ctx: *anyopaque, exec: *const Context, todo: Sums) Error!void,
+};
+
 pub const Side = enum(u1) { mixer, experts };
 
 /// The number of the connection before the token mixer or the experts of a layer.
@@ -54,6 +77,8 @@ pub const CardHyper = struct {
         close: *const fn (ctx: *anyopaque) void,
         /// Null when the delta nets are on the host.
         delta: ?*const fn (ctx: *anyopaque, exec: *const Context, todo: Delta) Error!void = null,
+        /// Null when the experts take their inputs from the host.
+        experts: ?*const Experts = null,
     };
 
     /// Starts a slab. Only one is open at a time, and each needs `close`, also after an error.

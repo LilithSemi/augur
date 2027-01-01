@@ -30,6 +30,8 @@ pub fn problem(args: cli.Args) ?[]const u8 {
     if (args.card_hyper != null and !std.mem.eql(u8, args.compute, "tenstorrent")) return "--card-hyper needs --compute tenstorrent";
     if (args.card_delta != null and !std.mem.eql(u8, args.compute, "tenstorrent")) return "--card-delta needs --compute tenstorrent";
     if ((args.card_delta orelse false) and !(args.card_hyper orelse true)) return "--card-delta on needs --card-hyper on";
+    if (args.card_experts != null and !std.mem.eql(u8, args.compute, "tenstorrent")) return "--card-experts needs --compute tenstorrent";
+    if ((args.card_experts orelse false) and !(args.card_hyper orelse true)) return "--card-experts on needs --card-hyper on";
     if (args.slots == 0 or args.slots > qwen_model.max_slots) return "--slots takes 1 to 32";
     if (args.slab) |rows| if (rows < augur.qwen.forward.max_rows or rows > augur.qwen.forward.max_slab) return "--slab takes 32 to 256";
     return null;
@@ -95,6 +97,12 @@ const Progress = struct {
                 .count => try self.out.print("the delta nets stay on the host, on the cards they need {d} cards and there are {d}, see --cards\n", .{ augur.tensix.delta_cards, r.card_count }),
                 .shape => try self.out.writeAll("the delta nets stay on the host, the cards have no program for this size of model\n"),
                 .memory => try self.out.print("the delta nets stay on the host, they need {d:.1} GiB more card memory and that does not fit\n", .{delta_gib}),
+            }
+            switch (r.experts) {
+                .off => {},
+                .cards => try self.out.writeAll("the experts take their inputs from the cards while a prompt is read\n"),
+                .hyper => try self.out.writeAll("the experts take their inputs from the host, because the hyper connections are there\n"),
+                .copies => try self.out.writeAll("the experts take their inputs from the host, because the router has no copy on every card\n"),
             }
         }
         try self.out.flush();
@@ -169,6 +177,7 @@ fn open(
         .slab = args.slab,
         .hyper = args.card_hyper orelse cards,
         .delta = args.card_delta orelse args.card_hyper orelse cards,
+        .slab_experts = args.card_experts orelse args.card_delta orelse args.card_hyper orelse cards,
         .kv_cache = if (args.kv_cache_cpu) |format| switch (format) {
             .f32 => .f32,
             .bf16 => .bf16,
@@ -491,6 +500,8 @@ test "the options that Qwen lacks are named" {
         .{ .args = .{ .cards = "0" }, .text = "--cards needs" },
         .{ .args = .{ .card_delta = false }, .text = "--card-delta needs --compute" },
         .{ .args = .{ .compute = "tenstorrent", .card_hyper = false, .card_delta = true }, .text = "--card-delta on needs --card-hyper on" },
+        .{ .args = .{ .card_experts = true }, .text = "--card-experts needs --compute" },
+        .{ .args = .{ .compute = "tenstorrent", .card_hyper = false, .card_experts = true }, .text = "--card-experts on needs --card-hyper on" },
         .{ .args = .{ .slots = 33 }, .text = "--slots" },
         .{ .args = .{ .slots = 0 }, .text = "--slots" },
     };

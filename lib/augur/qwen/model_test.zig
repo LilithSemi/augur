@@ -406,6 +406,13 @@ test "delta nets on the cards take only their matrices out of the copies, and wi
 
     got = model.readingOn(&held, config, 4, 119, .{ .device = cards, .hyper = true, .delta = true }, 128 << 30);
     try testing.expectEqual(model.Reading{ .copies = true, .hyper = .cards, .delta = .cards }, got);
+    got = model.readingOn(&held, config, 4, 119, .{ .device = cards, .hyper = true, .delta = true, .slab_experts = true }, 128 << 30);
+    try testing.expectEqual(model.Reading{ .copies = true, .hyper = .cards, .delta = .cards, .experts = .cards }, got);
+    got = model.readingOn(&held, config, 4, 119, .{ .device = cards, .hyper = true, .delta = true, .slab_experts = true, .copies = false }, 128 << 30);
+    try testing.expectEqual(model.ExpertsPlace.copies, got.experts);
+    got = model.readingOn(&held, config, 4, 119, .{ .device = cards, .slab_experts = true }, 128 << 30);
+    try testing.expectEqual(model.ExpertsPlace.hyper, got.experts);
+    got = model.readingOn(&held, config, 4, 119, .{ .device = cards, .hyper = true, .delta = true }, 128 << 30);
     try testing.expect(!held.groups.items[0].reads and held.groups.items[1].reads and !held.groups.items[2].reads);
     try testing.expectEqual(@as(u64, one), held.reading_need);
 }

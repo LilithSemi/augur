@@ -1,5 +1,5 @@
 //! Runs Qwen3.8-Flash-Next through Augur and compares it with recorded greedy answers.
-//! Usage: qwen-check FIRST_SHARD CONFIG RECORD.json [--steps N] [--threads N] [--slab N] [--counts] [--drafts N] [--cards LIST] [--pin] [--bf16] [--stages] [--host-hyper] [--no-copies] [--card-hyper on|off] [--card-delta on|off]
+//! Usage: qwen-check FIRST_SHARD CONFIG RECORD.json [--steps N] [--threads N] [--slab N] [--counts] [--drafts N] [--cards LIST] [--pin] [--bf16] [--stages] [--host-hyper] [--no-copies] [--card-hyper on|off] [--card-delta on|off] [--card-experts on|off] [--expert-parts N]
 //! With --drafts the record is decoded with that many drafts a pass. With --cards the large matrices
 //! go on those Tenstorrent cards, such as 0,1,2,3. --slab sets the rows of a pass that reads the prompt
 //! (32 to 256, 32 is one block). Reading prints the time of each part for each token. --counts also
@@ -8,7 +8,10 @@
 //! --no-copies leaves out. The run prints the layout and the rows of the largest matrix call.
 //! --card-hyper on, with --cards, runs the hyper connections of passes over 32 rows on the cards, and
 //! the run prints their slabs, rounds and times. --card-delta puts the delta nets of these passes there
-//! too, with four cards. It is on with --card-hyper unless it says off.
+//! too, with four cards. It is on with --card-hyper unless it says off. --card-experts lets the router
+//! and the experts of these passes take their inputs from the cards, and the run prints their times. It
+//! is as --card-delta unless it is given. --expert-parts gives each expert job of 32 rows to N tiles then
+//! (1, 2, 5 or 10), and --counts also prints the rows of each expert for the program that times a round.
 //! A record has the keys `prompt_token_ids` and `generated_token_ids`.
 
 const std = @import("std");
@@ -51,12 +54,14 @@ pub fn main(init: std.process.Init) !void {
     var no_copies = false;
     var card_hyper = false;
     var card_delta: ?bool = null;
+    var card_experts: ?bool = null;
+    var expert_parts: usize = 1;
     var project: usize = forward.max_rows;
     var kv: qwen.attention.KvFormat = .f32;
     var it = std.process.Args.Iterator.init(init.minimal.args);
     _ = it.next();
     while (it.next()) |arg| {
-        const number: ?*usize = if (std.mem.eql(u8, arg, "--steps")) &steps else if (std.mem.eql(u8, arg, "--threads")) &threads else if (std.mem.eql(u8, arg, "--slab") or std.mem.eql(u8, arg, "--rows")) &width else if (std.mem.eql(u8, arg, "--drafts")) &drafts else null;
+        const number: ?*usize = if (std.mem.eql(u8, arg, "--steps")) &steps else if (std.mem.eql(u8, arg, "--threads")) &threads else if (std.mem.eql(u8, arg, "--slab") or std.mem.eql(u8, arg, "--rows")) &width else if (std.mem.eql(u8, arg, "--drafts")) &drafts else if (std.mem.eql(u8, arg, "--expert-parts")) &expert_parts else null;
         if (std.mem.eql(u8, arg, "--pin")) {
             pin = true;
         } else if (std.mem.eql(u8, arg, "--counts")) {
@@ -71,6 +76,8 @@ pub fn main(init: std.process.Init) !void {
             card_hyper = try isOn(it.next());
         } else if (std.mem.eql(u8, arg, "--card-delta")) {
             card_delta = try isOn(it.next());
+        } else if (std.mem.eql(u8, arg, "--card-experts")) {
+            card_experts = try isOn(it.next());
         } else if (std.mem.eql(u8, arg, "--host-hyper")) {
             packed_hyper = true;
         } else if (std.mem.eql(u8, arg, "--cards")) {
@@ -86,6 +93,11 @@ pub fn main(init: std.process.Init) !void {
     if (held != paths.len) return error.MissingPath;
     if (card_delta orelse false and !card_hyper) {
         std.debug.print("--card-delta on needs --card-hyper on\n", .{});
+        return error.UnsupportedDeviceOptions;
+    }
+    const wants_experts = card_experts orelse card_delta orelse card_hyper;
+    if (card_experts orelse false and (!card_hyper or no_copies)) {
+        std.debug.print("--card-experts on needs --card-hyper on and the copies\n", .{});
         return error.UnsupportedDeviceOptions;
     }
 
@@ -167,6 +179,8 @@ pub fn main(init: std.process.Init) !void {
             try qwen.model.addDelta(gpa, opened, &model, threads);
             std.debug.print("delta nets on the cards: {d} bytes in {d:.0} ms\n", .{ opened.engine.bytesUsed() - before, since(from, io) });
         }
+        opened.slab_experts = wants_experts and copies;
+        opened.expert_parts = @intCast(expert_parts);
         exec.tensix = opened;
         std.debug.print("{d} matrices on cards {s}, {d} on the host\n", .{ placed.cards, text, placed.host });
         std.debug.print("matrix layout: {d} of {d} with a copy on every card, {d} rows in one call, the rest split with 32 rows\n", .{ copied, placed.cards, project });
@@ -186,8 +200,14 @@ pub fn main(init: std.process.Init) !void {
     if (host_hyper) |*h| batch.host_hyper = h;
     if (card) |c| batch.cards = c.cardHyper();
     batch.experts_rows = width;
+    const watched = watchedLayers(model.layers.len);
+    var detailed: [3]qwen.experts.Counts = undefined;
+    for (&detailed, watched) |*d, l| d.* = .{ .call = l };
     var census: qwen.experts.Census = .{};
-    if (counts) batch.experts.census = &census;
+    if (counts) {
+        batch.experts.census = &census;
+        batch.slab_experts.counts = &detailed;
+    }
 
     if (record.value.object.get("texts")) |texts| return scoreTexts(gpa, io, &exec, &batch, &model, config, kv, texts, steps);
 
@@ -197,9 +217,10 @@ pub fn main(init: std.process.Init) !void {
     if (card) |c| std.debug.print("matrix calls: {d}, the largest took {d} rows\n", .{ c.calls, c.most_rows });
     std.debug.print("read {d} tokens in {d:.0} ms, {d:.1} ms each, passes of {d} rows, experts in calls of {d} rows\n", .{ prompt.len, read_ms, read_ms / @as(f64, @floatFromInt(prompt.len)), width, batch.experts_rows });
     std.debug.print("reading, each part in ms for each token:\n", .{});
-    if (counts) printCensus(&census, model.layers.len);
+    if (counts) printCensus(&census, &detailed, model.layers.len);
     printTime(&batch, &exec, .{}, @floatFromInt(prompt.len));
     if (card) |c| printSlabs(c, @floatFromInt(prompt.len));
+    if (card) |c| printExperts(c, &batch, @floatFromInt(prompt.len));
     batch.spent = @splat(0);
     var prof: qwen.hyper.Prof = .{};
     if (stages) batch.hyper.prof = &prof;
@@ -294,13 +315,40 @@ test "the surprise of a token is the negative log of its probability" {
     try std.testing.expectApproxEqAbs(@as(f64, @log(1.0 + @exp(3.0))), surprise(&.{ 5, 2 }, 1), 1e-6);
 }
 
+fn watchedLayers(layers: usize) [3]usize {
+    return .{ 1, layers / 2, layers -| 2 };
+}
+
 /// The groups, jobs and largest group of an early, a middle and a late layer of the first pass.
-fn printCensus(census: *const qwen.experts.Census, layers: usize) void {
+fn printCensus(census: *const qwen.experts.Census, counts: []const qwen.experts.Counts, layers: usize) void {
     if (census.count < layers or layers < 4) return;
-    for ([_]usize{ 1, layers / 2, layers - 2 }) |l| {
+    for (watchedLayers(layers)) |l| {
         const e = census.entries[l];
         std.debug.print("layer {d}: {d} rows, {d} groups, {d} jobs of at most 32 rows, largest group {d} rows\n", .{ l, e.rows, e.groups, e.jobs, e.largest });
     }
+    for (counts) |*d| {
+        if (d.experts == 0) continue;
+        std.debug.print("counts {d}:", .{d.call});
+        for (d.rows[0..d.experts]) |n| std.debug.print(" {d}", .{n});
+        std.debug.print("\n", .{});
+    }
+}
+
+/// The time of each part of the experts that take their inputs from the cards. The parts of the engine
+/// are inside route and sum. What they leave out of sum is the start of the threads and the checks.
+fn printExperts(card: *const augur.tensix.Tensix, batch: *const forward.Batch, tokens: f64) void {
+    const s = card.engine.slabExpertStats();
+    if (s.calls == 0) return;
+    const scale = 1e-6 / tokens;
+    std.debug.print("experts of slabs: {d} calls, {d} rounds, {d} jobs, {d} whole blocks\n  ms for each token: ", .{ s.calls, s.rounds, s.jobs, s.whole });
+    inline for (comptime std.meta.fieldNames(qwen.experts.SlabPart), batch.slab_experts.spent) |name, ns| {
+        std.debug.print("{s} {d:.4}  ", .{ name, @as(f64, @floatFromInt(ns)) * scale });
+    }
+    std.debug.print("\n  inside sum: ", .{});
+    inline for (.{ "plan", "pack", "table", "round", "idle" }) |name| {
+        std.debug.print("{s} {d:.4}  ", .{ name, @as(f64, @floatFromInt(@field(s, name ++ "_ns"))) * scale });
+    }
+    std.debug.print("\n", .{});
 }
 
 /// The mean and the longest time of a thread in each stage of the hyper connections.

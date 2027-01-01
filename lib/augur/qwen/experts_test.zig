@@ -5,6 +5,9 @@ const config_mod = @import("Config.zig");
 const loader = @import("loader.zig");
 const experts = @import("experts.zig");
 const syn = @import("synthetic_test.zig");
+const card_hyper = @import("card_hyper.zig");
+const kernel = @import("kernel.zig");
+const Tensor = @import("augur-weights").Tensor;
 
 const shape: experts.Shape = .{
     .hidden = 64,
@@ -94,6 +97,151 @@ test "experts rows together equal rows one at a time, with and without a pool" {
         try syn.expectSame(&together[t], &single[t]);
         try syn.expectSame(&together[t], &single_pooled[t]);
     }
+}
+
+fn product(m: Tensor, x: []const f32, out: []f32) void {
+    for (out, 0..) |*o, i| o.* = kernel.dotBf16(m.data[i * x.len * 2 ..][0 .. x.len * 2], x);
+}
+
+/// The router scores of rows, for a test that stands in for the cards.
+pub fn routeOnHost(w: *const loader.ExpertsWeights, xs: []const []const f32, scores: []const []f32) !void {
+    if (scores.len != xs.len) return error.Malformed;
+    for (scores, xs) |s, x| product(w.router, x, s);
+}
+
+/// The sums of the experts as the cards give them. It refuses a row that has a slot twice, and counts
+/// that each row has all its slots.
+pub fn sumOnHost(w: *const loader.ExpertsWeights, xs: []const []const f32, todo: card_hyper.Sums) !void {
+    if (todo.outs.len != xs.len or todo.weights.len != xs.len) return error.Malformed;
+    const inner: usize = @intCast(@max(w.expert_hidden, w.shared_gate.dims[0]));
+    var buffer: [2][64]f32 = undefined;
+    var result: [64]f32 = undefined;
+    var seen: [256]u32 = @splat(0);
+    for (todo.outs) |out| @memset(out, 0);
+    for (todo.groups) |g| for (g.members) |m| {
+        const bit = @as(u32, 1) << @intCast(m.slot);
+        if (seen[m.token] & bit != 0) return error.Malformed;
+        seen[m.token] |= bit;
+        const shared = g.expert == w.gate_up.dims[0];
+        const view = if (shared) null else w.expert(g.expert);
+        const gate = if (view) |v| v.gate else w.shared_gate;
+        const up = if (view) |v| v.up else w.shared_up;
+        const down = if (view) |v| v.down else w.shared_down;
+        const rows_of: usize = @intCast(gate.dims[0]);
+        if (rows_of > inner) return error.Malformed;
+        const x = xs[m.token];
+        product(gate, x, buffer[0][0..rows_of]);
+        product(up, x, buffer[1][0..rows_of]);
+        for (buffer[0][0..rows_of], buffer[1][0..rows_of]) |*a, b| a.* = kernel.silu(a.*) * b;
+        product(down, buffer[0][0..rows_of], result[0..x.len]);
+        for (todo.outs[m.token], result[0..x.len]) |*o, y| o.* += todo.weights[m.token][m.slot] * y;
+    };
+    for (seen[0..xs.len], todo.weights) |bits, list| if (bits != (@as(u32, 1) << @intCast(list.len)) - 1) return error.Malformed;
+}
+
+/// Stands in for the cards with the block inputs of a slab.
+const Inputs = struct {
+    xs: []const []const f32,
+    sums: usize = 0,
+
+    const functions: card_hyper.Experts = .{ .route = route, .dot = dot, .sum = sum };
+    const table: card_hyper.CardHyper.VTable = .{ .open = undefined, .step = undefined, .close = undefined, .experts = &functions };
+
+    fn handle(self: *Inputs) card_hyper.CardHyper {
+        return .{ .ctx = self, .vtable = &table, .most_rows = 256 };
+    }
+
+    fn route(ctx: *anyopaque, _: *const Context, w: *const loader.ExpertsWeights, scores: []const []f32) card_hyper.Error!void {
+        const self: *Inputs = @ptrCast(@alignCast(ctx));
+        return routeOnHost(w, self.xs, scores);
+    }
+
+    fn dot(ctx: *anyopaque, row: usize, with: []const f32) f32 {
+        const self: *Inputs = @ptrCast(@alignCast(ctx));
+        return kernel.dot(with, self.xs[row]);
+    }
+
+    fn sum(ctx: *anyopaque, _: *const Context, todo: card_hyper.Sums) card_hyper.Error!void {
+        const self: *Inputs = @ptrCast(@alignCast(ctx));
+        self.sums += 1;
+        return sumOnHost(todo.w, self.xs, todo);
+    }
+};
+
+test "a slab with its inputs on the cards has the choices and the sums of the host" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const wide: experts.Shape = .{ .hidden = 64, .experts = .{ .count = 40, .per_token = 10, .hidden = 24, .shared_hidden = 24 } };
+    var w: loader.ExpertsWeights = .{
+        .router = try syn.matrix(arena, 11, &.{ 40, 64 }, 0.8),
+        .gate_up = try syn.matrix(arena, 12, &.{ 40, 48, 64 }, 0.2),
+        .down = try syn.matrix(arena, 13, &.{ 40, 64, 24 }, 0.3),
+        .shared_gate = try syn.matrix(arena, 14, &.{ 24, 64 }, 0.25),
+        .shared_up = try syn.matrix(arena, 15, &.{ 24, 64 }, 0.25),
+        .shared_down = try syn.matrix(arena, 16, &.{ 64, 24 }, 0.3),
+        .shared_scale = try syn.vec(arena, 17, 64, 0.5, 0),
+        .expert_hidden = 24,
+        .half_dims = .{ 24, 64 },
+    };
+    const level = try syn.matrix(arena, 11, &.{ 40, 64 }, 0);
+    const scores = w.router;
+    var rig = try syn.Rig.init(gpa, 3);
+    defer rig.deinit(gpa);
+    const scratch = try gemv.BatchScratch.alloc(gpa, &rig.exec, 32, wide.scratchCols());
+    defer scratch.free(gpa);
+    var host = try experts.Batch.alloc(gpa, wide, 256);
+    defer host.free(gpa);
+    var cards = try experts.Batch.alloc(gpa, wide, 256);
+    defer cards.free(gpa);
+    var slab = try experts.SlabBatch.alloc(gpa, wide, 256);
+    defer slab.free(gpa);
+    var detailed = [_]experts.Counts{.{ .call = 1 }};
+    slab.counts = &detailed;
+    var census: experts.Census = .{};
+    var plain: experts.Census = .{};
+    cards.census = &census;
+    host.census = &plain;
+    const xs = try arena.alloc([]const f32, 256);
+    const want = try arena.alloc([]f32, 256);
+    const got = try arena.alloc([]f32, 256);
+    for (xs, want, got, 0..) |*x, *a, *b, t| {
+        x.* = try syn.vec(arena, 900 + t, 64, 1.0, 0);
+        a.* = try arena.alloc(f32, 64);
+        b.* = try arena.alloc(f32, 64);
+    }
+    // With a router of zeros all experts have one score, and the first ones win.
+    for ([_]usize{ 256, 100, 33, 40 }, [_]Tensor{ scores, scores, scores, level }, 0..) |n, router, call| {
+        w.router = router;
+        var inputs: Inputs = .{ .xs = xs[0..n] };
+        try experts.stepRows(&rig.exec, scratch, &host, &w, xs[0..n], want[0..n]);
+        for (got[0..n]) |row| @memset(row, std.math.nan(f32));
+        try experts.stepCards(&rig.exec, &cards, &slab, inputs.handle(), &w, got[0..n]);
+        try std.testing.expectEqual(@as(usize, 1), inputs.sums);
+        for (host.choices[0..n], cards.choices[0..n], want[0..n], got[0..n]) |a, b, y, z| {
+            for (a, b, 0..) |c, d, k| {
+                try std.testing.expectEqual(c.id, d.id);
+                try std.testing.expectApproxEqRel(c.weight, d.weight, 3e-6);
+                if (call == 3) try std.testing.expectEqual(k, d.id);
+            }
+            try syn.expectClose(y, z);
+        }
+    }
+    try std.testing.expectEqualSlices(experts.Census.Entry, plain.entries[0..4], census.entries[0..4]);
+    try std.testing.expectEqual(@as(u32, 40), detailed[0].experts);
+    var counted: [40]u16 = @splat(0);
+    w.router = scores;
+    try experts.stepRows(&rig.exec, scratch, &host, &w, xs[0..100], want[0..100]);
+    for (host.choices[0..100]) |list| for (list) |c| {
+        counted[c.id] += 1;
+    };
+    try std.testing.expectEqualSlices(u16, &counted, detailed[0].rows[0..40]);
+    for (slab.spent) |ns| try std.testing.expect(ns != 0);
+    // Without the functions of the cards the call is refused.
+    const without: card_hyper.CardHyper.VTable = .{ .open = undefined, .step = undefined, .close = undefined };
+    var inputs: Inputs = .{ .xs = xs };
+    try std.testing.expectError(error.Malformed, experts.stepCards(&rig.exec, &cards, &slab, .{ .ctx = &inputs, .vtable = &without, .most_rows = 256 }, &w, got));
 }
 
 const want_out = [_]f32{

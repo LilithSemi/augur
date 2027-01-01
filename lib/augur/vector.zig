@@ -6,6 +6,12 @@ const cpu = @import("builtin").cpu;
 pub const lanes = if (cpu.arch == .x86_64 and std.Target.x86.featureSetHas(cpu.features, .avx512f)) 16 else 8;
 pub const Vec = @Vector(lanes, f32);
 
+/// Reads a vector from any byte address. A vector that comes from a copied array of bytes, as in
+/// `@bitCast(bytes[0..32].*)`, is built one byte at a time and takes about 80 instructions.
+pub inline fn read(comptime V: type, bytes: *const [@sizeOf(V)]u8) V {
+    return @as(*align(1) const V, @ptrCast(bytes)).*;
+}
+
 /// The largest relative error is about 1.2e-7. Inputs stop at -87 and 88.
 pub fn exp(x: Vec) Vec {
     const Int = @Vector(lanes, i32);
@@ -32,5 +38,14 @@ test "vector exp and silu stay close to the scalar functions" {
         try std.testing.expect(@abs(exp(@splat(v))[lanes - 1] - want) <= want * 3e-7);
         const s = v / (1 + @exp(-v));
         try std.testing.expect(@abs(silu(@splat(v))[0] - s) <= @abs(s) * 5e-7);
+    }
+}
+
+test "read takes the bytes in order from any address" {
+    var bytes: [40]u8 = undefined;
+    for (&bytes, 0..) |*b, i| b.* = @intCast(6 * i);
+    for (0..8) |at| {
+        const got: [16]u16 = read(@Vector(16, u16), bytes[at..][0..32]);
+        for (got, 0..) |v, i| try std.testing.expectEqual(std.mem.readInt(u16, bytes[at + 2 * i ..][0..2], .little), v);
     }
 }

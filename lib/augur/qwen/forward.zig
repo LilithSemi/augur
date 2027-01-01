@@ -221,11 +221,14 @@ pub const Batch = struct {
     /// When set, passes with few rows read the hyper connections from it.
     host_hyper: ?*const HostHyper = null,
     /// When set, passes of `card_hyper_rows` rows and more run the hyper connections of the layers on
-    /// it. When it has the delta nets, passes over one text run them there too.
+    /// it. When it has the delta nets, passes over one text run them there too, and when it has the
+    /// experts, those take their inputs from there.
     cards: ?card_hyper.CardHyper = null,
     delta_net: delta_net.Batch,
     attention: attention.Batch,
     experts: experts.Batch,
+    /// For a pass whose experts take their inputs from the cards.
+    slab_experts: experts.SlabBatch,
     /// The scores of each row, for `forwardRowsScored`. Null until `allocScores`.
     scores: ?[][]f32 = null,
     spent: [@typeInfo(Part).@"enum".field_names.len]u64 = @splat(0),
@@ -289,6 +292,8 @@ pub const Batch = struct {
         self.attention = try .allocProject(gpa, attention_shape, block, project, max_ctx, exec.workers());
         errdefer self.attention.free(gpa);
         self.experts = try .alloc(gpa, experts_shape, width);
+        errdefer self.experts.free(gpa);
+        self.slab_experts = try .alloc(gpa, experts_shape, width);
         self.experts.project = project;
         return self;
     }
@@ -302,6 +307,7 @@ pub const Batch = struct {
     pub fn free(self: *Batch) void {
         const gpa = self.gpa;
         if (self.scores) |list| freeRows(gpa, list);
+        self.slab_experts.free(gpa);
         self.experts.free(gpa);
         self.attention.free(gpa);
         self.delta_net.free(gpa);
@@ -570,6 +576,7 @@ const Pass = struct {
         const ys = batch.ys_in[0..n];
         // One call takes the experts of the slab, or each call takes a block.
         const together = if (batch.experts_rows >= n) n else batch.block;
+        const experts_there = cards.vtable.experts != null and together == n;
         batch.lap(.table, &p.clock);
         try cards.open(n);
         defer cards.close();
@@ -592,7 +599,7 @@ const Pass = struct {
             const first: card_hyper.Read = .{ .index = card_hyper.indexOf(l, .mixer), .xs = if (there == null) p.xs else &.{} };
             try p.stepCards(cards, if (on_host) .{ .load = p.residual_in, .read = first } else .{ .write = ys, .read = first });
             on_host = false;
-            const second: card_hyper.Read = .{ .index = card_hyper.indexOf(l, .experts), .xs = p.xs };
+            const second: card_hyper.Read = .{ .index = card_hyper.indexOf(l, .experts), .xs = if (experts_there) &.{} else p.xs };
             var at: usize = 0;
             if (there) |s| {
                 if (loads) s.settleWith(p.exec);
@@ -603,6 +610,11 @@ const Pass = struct {
             } else {
                 while (at < n) : (at += batch.project) try p.mixWide(l, at, @min(batch.project, n - at));
                 try p.stepCards(cards, .{ .write = ys, .read = second });
+            }
+            if (experts_there) {
+                try experts.stepCards(p.exec, &batch.experts, &batch.slab_experts, cards, &p.model.layers[l].experts, p.ys);
+                batch.lap(.experts, &p.clock);
+                continue;
             }
             at = 0;
             while (at < n) : (at += together) try p.mixExperts(l, at, @min(together, n - at));

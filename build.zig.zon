@@ -9,8 +9,8 @@
             .hash = "vulcan-0.0.0-d6EfZAXU_QDu88VHA-gHnLfSoU-wpBkwRWrk1yJVpPFn",
         },
         .anvil = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/anvil#49ab31cc5d890fa403962d433524006980cc73ca",
-            .hash = "anvil-0.1.0-RQTarcjhOADz5G9iVG_BzBt-tM_P7xmokbbhnN0y-ISO",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/anvil#92380483dedd9b4db17439af45398b73d3551f55",
+            .hash = "anvil-0.1.0-RQTarRCLOQBfBNn5I19bZfP1-yKlHoNCcNljSBKop6mi",
         },
     },
     .paths = .{

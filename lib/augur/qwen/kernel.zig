@@ -51,7 +51,7 @@ pub fn silu(x: f32) f32 {
 
 /// Eight or sixteen bf16 values at any byte offset. A bf16 is the top half of an f32.
 inline fn loadBf16(bytes: []const u8, at: usize) Vec {
-    const raw: @Vector(lanes, u16) = @bitCast(bytes[at..][0 .. lanes * 2].*);
+    const raw = vector.read(@Vector(lanes, u16), bytes[at..][0 .. lanes * 2]);
     const high: @Vector(lanes, u32) = raw;
     return @bitCast(high << @as(@Vector(lanes, u5), @splat(16)));
 }

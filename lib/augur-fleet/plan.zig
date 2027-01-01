@@ -236,6 +236,7 @@ fn mismatch(arena: std.mem.Allocator, model: *const config_mod.Model, nemo: bool
         if (o.slab != defaults.slab) return try arena.print("{s}: slab is an option of Qwen models", .{model.name});
         if (o.card_hyper != defaults.card_hyper) return try arena.print("{s}: card_hyper is an option of Qwen models", .{model.name});
         if (o.card_delta != defaults.card_delta) return try arena.print("{s}: card_delta is an option of Qwen models", .{model.name});
+        if (o.card_experts != defaults.card_experts) return try arena.print("{s}: card_experts is an option of Qwen models", .{model.name});
         inline for (glm_only) |field| {
             if (@field(o, field) != @field(defaults, field)) return try arena.print("{s}: {s} is an option of GLM models", .{ model.name, field });
         }
@@ -263,6 +264,7 @@ fn mismatch(arena: std.mem.Allocator, model: *const config_mod.Model, nemo: bool
     if (o.slab != defaults.slab) return try arena.print("{s}: slab is an option of Qwen models", .{model.name});
     if (o.card_hyper != defaults.card_hyper) return try arena.print("{s}: card_hyper is an option of Qwen models", .{model.name});
     if (o.card_delta != defaults.card_delta) return try arena.print("{s}: card_delta is an option of Qwen models", .{model.name});
+    if (o.card_experts != defaults.card_experts) return try arena.print("{s}: card_experts is an option of Qwen models", .{model.name});
     if (o.cards.len != 0) return try arena.print("{s}: cards is an option of Mistral 5 Nano", .{model.name});
     if (o.card_clock != defaults.card_clock) return try arena.print("{s}: card_clock is an option of Mistral 5 Nano", .{model.name});
     if (o.expert_lists.len != 0) return try arena.print("{s}: expert_lists is an option of Mistral 5 Nano", .{model.name});
@@ -291,6 +293,7 @@ fn deepseekMismatch(arena: std.mem.Allocator, model: *const config_mod.Model) er
     if (o.slab != defaults.slab) return try arena.print("{s}: slab is an option of Qwen models", .{model.name});
     if (o.card_hyper != defaults.card_hyper) return try arena.print("{s}: card_hyper is an option of Qwen models", .{model.name});
     if (o.card_delta != defaults.card_delta) return try arena.print("{s}: card_delta is an option of Qwen models", .{model.name});
+    if (o.card_experts != defaults.card_experts) return try arena.print("{s}: card_experts is an option of Qwen models", .{model.name});
     if (o.resident != defaults.resident) return try arena.print("{s}: DeepSeek does not have the option resident yet", .{model.name});
     inline for (nemo_only ++ glm_only) |field| {
         if (comptime std.mem.eql(u8, field, "pack_experts")) continue;
@@ -377,6 +380,7 @@ test "options of the other model and a missing file are named" {
         .{ ".{ .models = .{.{ .name = \"a\", .path = \"no.gguf\", .options = .{ .slab = 256 } }} }", "a: slab is an option of Qwen models" },
         .{ ".{ .models = .{.{ .name = \"a\", .path = \"no.gguf\", .options = .{ .card_hyper = true } }} }", "a: card_hyper is an option of Qwen models" },
         .{ ".{ .models = .{.{ .name = \"a\", .path = \"no.gguf\", .options = .{ .card_delta = true } }} }", "a: card_delta is an option of Qwen models" },
+        .{ ".{ .models = .{.{ .name = \"a\", .path = \"no.gguf\", .options = .{ .card_experts = true } }} }", "a: card_experts is an option of Qwen models" },
         .{ ".{ .models = .{.{ .name = \"a\", .path = \"no.gguf\" }} }", "a: cannot open no.gguf" },
         .{ ".{ .gpus = .{.{ .device = 2 }}, .models = .{.{ .name = \"a\", .path = \"no.gguf\", .gpu = .{ .device = 2 } }} }", "a: gpu 2 does not exist, this machine has 1" },
         .{ ".{ .listen = \"localhost:http\", .models = .{.{ .name = \"a\", .path = \"b\" }} }", "listen needs" },

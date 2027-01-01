@@ -76,6 +76,9 @@ pub const Options = struct {
     /// 27 MiB for each layer on every card, and leave the copies of their matrices out, which are larger.
     /// When it is not possible the host runs them, see `Report.delta`.
     delta: bool = false,
+    /// With `hyper` and `copies`, the router and the experts of a slab take the block inputs from where
+    /// the cards put them, see `Report.experts`.
+    slab_experts: bool = false,
     /// Threads that read the pages of the n-gram table ahead of the passes. Zero turns it off.
     table_helpers: u32 = 4,
     watch: ?Watch = null,
@@ -123,6 +126,8 @@ pub const Report = struct {
     /// The same for the delta nets.
     delta: DeltaPlace = .off,
     delta_need: u64 = 0,
+    /// Where the experts of a slab take the block inputs from.
+    experts: ExpertsPlace = .off,
     /// The rows of one call of a matrix product.
     project_rows: usize = 32,
     fault_buffer: [160]u8 = undefined,
@@ -391,12 +396,24 @@ pub fn deltaPlace(config: Config, cards: usize, hyper: HyperPlace, used: u64, ha
     return .cards;
 }
 
+/// Where the router and the experts of a slab take their inputs from. All but `cards` is the host,
+/// with the reason.
+pub const ExpertsPlace = enum {
+    off,
+    cards,
+    /// The hyper connections are on the host.
+    hyper,
+    /// The router has no copy on every card.
+    copies,
+};
+
 /// The parts of reading a slab that go on the cards.
 pub const Reading = struct {
     copies: bool,
     copies_dropped: bool = false,
     hyper: HyperPlace = .off,
     delta: DeltaPlace = .off,
+    experts: ExpertsPlace = .off,
 };
 
 /// Decides what goes on the cards beside the matrices of `held`. When the delta nets go there, their
@@ -426,6 +443,7 @@ fn readingWith(held: *const Plan, config: Config, cards: usize, tiles: usize, op
     const used = held.need + if (out.copies) copies_need else 0;
     if (options.hyper) out.hyper = hyperPlace(config, cards, tiles, slab, used, have);
     if (delta) out.delta = deltaPlace(config, cards, out.hyper, used + hyperBytes(config, cards), have);
+    if (options.slab_experts) out.experts = if (out.hyper != .cards) .hyper else if (!out.copies) .copies else .cards;
     return out;
 }
 
@@ -734,6 +752,7 @@ pub const Model = struct {
         report.copies_need = held.reading_need * self.card_count;
         report.hyper = reading.hyper;
         report.delta = reading.delta;
+        report.experts = reading.experts;
         if (options.hyper) report.hyper_need = hyperBytes(self.config, self.card_count);
         if (options.delta) report.delta_need = deltaBytes(self.config, self.card_count);
         const rows_per_call = if (copies) tensix.callRows(true, self.card_count, slab) / forward.max_rows * forward.max_rows else forward.max_rows;
@@ -772,6 +791,7 @@ pub const Model = struct {
                 error.CardFull => {
                     report.hyper = .memory;
                     if (report.delta == .cards) report.delta = .hyper;
+                    if (report.experts == .cards) report.experts = .hyper;
                 },
                 else => return err,
             };
@@ -783,6 +803,7 @@ pub const Model = struct {
                 else => return err,
             };
         }
+        card.slab_experts = report.experts == .cards;
         report.fault_len = 0;
         report.card_bytes = card.engine.bytesUsed();
         report.card_ns = since(io, start);

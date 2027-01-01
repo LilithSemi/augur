@@ -10,6 +10,8 @@ const delta_net = @import("delta_net.zig");
 const gemv = @import("../gemv.zig");
 const card_hyper = @import("card_hyper.zig");
 const engine_test = @import("engine_test.zig");
+const experts_test = @import("experts_test.zig");
+const kernel = @import("kernel.zig");
 const same = @import("forward_test.zig");
 const synthetic = @import("synthetic_test.zig");
 const Context = @import("../Context.zig").Context;
@@ -43,10 +45,11 @@ const Fake = struct {
     net_batch: delta_net.Batch,
     net_scratch: gemv.BatchScratch,
     delta_rounds: usize = 0,
+    expert_rounds: usize = 0,
     /// This step fails.
     fail_at: ?usize = null,
     /// The parts of the steps of the last slab: load, write, write of a delta net, store and the number
-    /// of a read. A delta round is `d` with its number, `<` for a load and `>` for a store.
+    /// of a read, with `x` when the host gets the block inputs. A delta round is `d` with its number, `<` for a load and `>` for a store.
     trace: std.ArrayList(u8) = .empty,
     /// Keeps the trace of all slabs, with a line for each.
     whole_trace: bool = false,
@@ -94,6 +97,41 @@ const Fake = struct {
     /// `handle` with the delta nets.
     fn handleDeltas(self: *Fake) card_hyper.CardHyper {
         return .{ .ctx = self, .vtable = &.{ .open = open, .step = step, .close = close, .delta = delta }, .most_rows = max_slab };
+    }
+
+    const functions: card_hyper.Experts = .{ .route = route, .dot = dot, .sum = sum };
+
+    /// `handle` with the delta nets and the experts.
+    fn handleAll(self: *Fake) card_hyper.CardHyper {
+        return .{ .ctx = self, .vtable = &.{ .open = open, .step = step, .close = close, .delta = delta, .experts = &functions }, .most_rows = max_slab };
+    }
+
+    fn inputs(self: *Fake, buffer: *[max_slab][]const f32) []const []const f32 {
+        for (buffer[0..self.rows], self.xs[0..self.rows]) |*to, x| to.* = x;
+        return buffer[0..self.rows];
+    }
+
+    fn route(ctx: *anyopaque, _: *const Context, w: *const loader.ExpertsWeights, scores: []const []f32) card_hyper.Error!void {
+        const self: *Fake = @ptrCast(@alignCast(ctx));
+        if (!self.has_x) return error.Malformed;
+        var buffer: [max_slab][]const f32 = undefined;
+        return experts_test.routeOnHost(w, self.inputs(&buffer), scores);
+    }
+
+    fn dot(ctx: *anyopaque, row: usize, with: []const f32) f32 {
+        const self: *Fake = @ptrCast(@alignCast(ctx));
+        return kernel.dot(with, self.xs[row]);
+    }
+
+    fn sum(ctx: *anyopaque, _: *const Context, todo: card_hyper.Sums) card_hyper.Error!void {
+        const self: *Fake = @ptrCast(@alignCast(ctx));
+        self.steps += 1;
+        self.expert_rounds += 1;
+        if (!self.has_x) return error.Malformed;
+        if (self.fail_at) |at| if (self.steps == at) return error.Malformed;
+        var buffer: [max_slab][]const f32 = undefined;
+        try experts_test.sumOnHost(todo.w, self.inputs(&buffer), todo);
+        self.trace.appendSlice(gpa, "e ") catch return error.Malformed;
     }
 
     fn open(ctx: *anyopaque, rows: usize) card_hyper.Error!void {
@@ -170,6 +208,8 @@ const Fake = struct {
             for (r.xs, self.xs[0..r.xs.len]) |to, from| @memcpy(to, from);
             self.has_gains = true;
             try self.trace.append(gpa, '0' + @as(u8, @intCast(r.index)));
+            // Only a test with the experts on the cards looks at the inputs of the host.
+            if (self.expert_rounds != 0 and r.xs.len != 0) try self.trace.append(gpa, 'x');
         }
         try self.trace.append(gpa, ' ');
     }
@@ -619,4 +659,63 @@ test "without the delta nets on the cards a slab never asks for them" {
     try testing.expectEqual(@as(usize, 2), pair.fake.slabs);
     try testing.expectEqual(@as(usize, 0), pair.fake.delta_rounds);
     try testing.expect(std.mem.indexOfAny(u8, pair.fake.trace.items, "dD") == null);
+}
+
+test "slabs with the experts on the cards leave the chat of the host and the block inputs of the experts there" {
+    var tokens: [600]u32 = undefined;
+    textOf(&tokens);
+    var pair: Pair = undefined;
+    try pair.init(128);
+    defer pair.deinit();
+    pair.cards.cards = pair.fake.handleAll();
+    pair.cards.experts_rows = max_slab;
+    const exec = &pair.threads.exec;
+    const model = &pair.small.model;
+    var want = try pair.state();
+    defer want.free();
+    var got = try pair.state();
+    defer got.free();
+    for ([_]struct { usize, usize }{ .{ 32, 0 }, .{ 33, 1 }, .{ 100, 1 }, .{ 256, 1 }, .{ 289, 2 }, .{ 600, 3 } }) |case| {
+        const len, const slabs = case;
+        want.reset();
+        got.reset();
+        pair.fake.expert_rounds = 0;
+        try forward.prefill(exec, &pair.host, &want, model, tokens[0..len]);
+        try forward.prefill(exec, &pair.cards, &got, model, tokens[0..len]);
+        // The small model has four layers.
+        try testing.expectEqual(4 * slabs, pair.fake.expert_rounds);
+        try nearChat(&want, &got);
+        for ([_]u32{ 9, 4 }) |token| {
+            try forward.forwardRows(exec, &pair.host, &.{&want}, null, model, &.{token}, &.{true});
+            try forward.forwardRows(exec, &pair.cards, &.{&got}, null, model, &.{token}, &.{true});
+        }
+        try nearChat(&want, &got);
+        try testing.expectEqual(4 * slabs, pair.fake.expert_rounds);
+    }
+    // Only the attention of layer 3 reads its block inputs on the host.
+    got.reset();
+    try forward.prefill(exec, &pair.cards, &got, model, tokens[0..40]);
+    try testing.expectEqualStrings("l0 d0<> D1 e ws l2 d1<> D3 e w4 d2<> D5 e w6x w7 e ws ", pair.fake.trace.items);
+
+    // An expert round that fails closes the slab, and the next chat is right.
+    want.reset();
+    try forward.prefill(exec, &pair.host, &want, model, tokens[0..200]);
+    got.reset();
+    pair.fake.steps = 0;
+    pair.fake.fail_at = 4;
+    try testing.expectError(error.Malformed, forward.prefill(exec, &pair.cards, &got, model, tokens[0..200]));
+    try testing.expectEqual(@as(usize, 4), pair.fake.steps);
+    try testing.expectEqual(@as(usize, 0), pair.fake.rows);
+    pair.fake.fail_at = null;
+    got.reset();
+    try forward.prefill(exec, &pair.cards, &got, model, tokens[0..200]);
+    try nearChat(&want, &got);
+
+    // Calls of 32 rows take the experts from the host.
+    pair.cards.experts_rows = 32;
+    pair.fake.expert_rounds = 0;
+    got.reset();
+    try forward.prefill(exec, &pair.cards, &got, model, tokens[0..200]);
+    try nearChat(&want, &got);
+    try testing.expectEqual(@as(usize, 0), pair.fake.expert_rounds);
 }

@@ -119,6 +119,10 @@ fn start(init: std.process.Init) !void {
         try sayf(io, gpa, "error: --card-delta does not go with --config, set card_delta in the options of the model\n", .{});
         std.process.exit(2);
     }
+    if (args.config != null and args.card_experts != null) {
+        try sayf(io, gpa, "error: --card-experts does not go with --config, set card_experts in the options of the model\n", .{});
+        std.process.exit(2);
+    }
     if (args.config != null and args.kv_cache_cpu != null) {
         try sayf(io, gpa, "error: --kv-cache does not go with --config, set kv_cache in the options of the model\n", .{});
         std.process.exit(2);
@@ -150,6 +154,10 @@ fn start(init: std.process.Init) !void {
     }
     if (args.card_delta != null) {
         try sayf(io, gpa, "error: --card-delta needs a Qwen checkpoint directory\n", .{});
+        std.process.exit(2);
+    }
+    if (args.card_experts != null) {
+        try sayf(io, gpa, "error: --card-experts needs a Qwen checkpoint directory\n", .{});
         std.process.exit(2);
     }
     if (args.kv_cache_cpu != null) {

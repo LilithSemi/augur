@@ -120,6 +120,8 @@ pub const Options = struct {
     card_hyper: bool = false,
     /// With `card_hyper`, runs the delta nets there too. Qwen only.
     card_delta: bool = false,
+    /// With `card_hyper`, the experts take their inputs from the cards there. Qwen only.
+    card_experts: bool = false,
     nemo_block_prefill: bool = true,
     /// `vram` modes need `nemo_resident` and `expert_lists`.
     expert_load: enum { demand, ram, vram, vram_ram } = .demand,

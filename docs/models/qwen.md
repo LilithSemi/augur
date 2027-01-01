@@ -20,6 +20,7 @@ augur serve -m DIR --compute tenstorrent --cards 0,1,2,3 --cluster \
 | `--kv-cache cpu=FORMAT` | Format of the attention cache in host memory, `f32` or `bf16`. `bf16` takes half the memory. |
 | `--card-hyper on\|off` | Run the hyper connections on the cards while a prompt is read. |
 | `--card-delta on\|off` | Run the delta nets there too. This needs four cards and `--card-hyper on`. |
+| `--card-experts on\|off` | The router and the experts take their inputs from the cards, and the host adds the results while the cards work. This needs `--card-hyper on`. |
 
 The server reads a model only from flags. A config file for several models cannot
 load this model yet.

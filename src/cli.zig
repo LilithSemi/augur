@@ -101,6 +101,8 @@ pub const Args = struct {
     card_hyper: ?bool = null,
     /// From `--card-delta`. Null follows `card_hyper`, and on needs it.
     card_delta: ?bool = null,
+    /// From `--card-experts`. Null follows `card_delta`, and on needs `card_hyper`.
+    card_experts: ?bool = null,
     /// Format of the attention cache on the host, from `--kv-cache cpu=FORMAT`. Null takes the model default.
     kv_cache_cpu: ?KvFormat = null,
     /// Rows of a pass that reads a prompt, from `--slab`. Null lets the model choose.
@@ -233,6 +235,7 @@ const Opt = enum {
     card_clock,
     card_hyper,
     card_delta,
+    card_experts,
     kv_cache,
     slab,
     device,
@@ -394,6 +397,7 @@ const specs = [_]Spec{
     .{ .opt = .card_clock, .group = .compute, .names = &.{"--card-clock"}, .meta = "MODE", .help = "with --compute tenstorrent: auto, full or low, the tile clock of the cards, auto is full while a request is read or answered and low after some seconds without work in a server, default auto" },
     .{ .opt = .card_hyper, .group = .compute, .names = &.{"--card-hyper"}, .meta = "MODE", .help = "Qwen only, with --compute tenstorrent: on or off, run the hyper connections on the cards while a prompt is read, needs 0.8 GiB more on every card, default on" },
     .{ .opt = .card_delta, .group = .compute, .names = &.{"--card-delta"}, .meta = "MODE", .help = "Qwen only, with four cards and --card-hyper on: on or off, run the delta nets on the cards too while a prompt is read, needs less card memory than their copies for the host, default as --card-hyper" },
+    .{ .opt = .card_experts, .group = .compute, .names = &.{"--card-experts"}, .meta = "MODE", .help = "Qwen only, with --card-hyper on: on or off, the router and the experts take their inputs from the cards while a prompt is read, default as --card-delta" },
     .{ .opt = .kv_cache, .group = .compute, .names = &.{"--kv-cache"}, .meta = "LIST", .help = "Qwen only: format of the attention cache per device, as device=format with commas between them, devices: cpu, formats: f32 or bf16, default cpu=f32" },
     .{ .opt = .slab, .group = .compute, .names = &.{"--slab"}, .meta = "N", .help = "Qwen only: prompt tokens that one pass reads, 32 to 256, default 256 with --compute tenstorrent and 32 without" },
     .{ .opt = .device, .group = .compute, .names = &.{ "-dev", "--device" }, .meta = "N", .help = "device ordinal for an explicit backend, default zero" },
@@ -636,6 +640,7 @@ fn apply(out: *Args, opt: Opt, arg: []const u8, value: ?[]const u8, diag: *Diagn
         .card_clock => out.card_clock = std.meta.stringToEnum(CardClock, value.?) orelse return invalid(diag, value.?, "expected auto, full or low"),
         .card_hyper => out.card_hyper = try onOff(value.?, diag),
         .card_delta => out.card_delta = try onOff(value.?, diag),
+        .card_experts => out.card_experts = try onOff(value.?, diag),
         .kv_cache => try parseKvCache(out, value.?, diag),
         .slab => out.slab = try number(u32, value.?, diag),
         .device => out.device = try number(u32, value.?, diag),
@@ -1199,6 +1204,13 @@ test "card delta is on or off and stays unset without the option" {
     try testing.expectEqual(@as(?bool, false), (try parseOk(&.{ "-m", "x", "--card-delta", "off" })).card_delta);
     _ = try expectError(error.InvalidValue, &.{ "-m", "x", "--card-delta", "yes" });
     _ = try expectError(error.MissingValue, &.{ "-m", "x", "--card-delta" });
+}
+
+test "card experts is on or off and stays unset without the option" {
+    try testing.expectEqual(@as(?bool, null), (try parseOk(&.{ "-m", "x", "--card-delta", "on" })).card_experts);
+    try testing.expectEqual(@as(?bool, true), (try parseOk(&.{ "-m", "x", "--card-experts", "on" })).card_experts);
+    try testing.expectEqual(@as(?bool, false), (try parseOk(&.{ "-m", "x", "--card-experts", "off" })).card_experts);
+    _ = try expectError(error.InvalidValue, &.{ "-m", "x", "--card-experts", "yes" });
 }
 
 test "card clock takes three modes and stays unset without the option" {

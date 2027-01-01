@@ -9,6 +9,7 @@ const QuantType = augur_weights.QuantType;
 const pool_mod = @import("pool.zig");
 const jit = @import("jit.zig");
 const Context = @import("Context.zig").Context;
+const readVector = @import("vector.zig").read;
 
 fn validGroups(ffn: usize, count: usize) usize {
     return if (count > 1 and (ffn / 32) % count == 0) count else 1;
@@ -967,7 +968,7 @@ comptime {
 
 /// Eight bf16 values at any byte offset. A bf16 is the top half of an f32, so a shift widens it.
 inline fn loadBF16(bytes: []const u8, at: usize) W {
-    const raw: @Vector(wide, u16) = @bitCast(bytes[at..][0 .. wide * 2].*);
+    const raw = readVector(@Vector(wide, u16), bytes[at..][0 .. wide * 2]);
     const high: @Vector(wide, u32) = raw;
     return @bitCast(high << @as(@Vector(wide, u5), @splat(16)));
 }
