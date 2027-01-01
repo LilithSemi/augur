@@ -1,0 +1,1 @@
+<s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]Hi[/INST]Hello!</s>[INST]And?[/INST]

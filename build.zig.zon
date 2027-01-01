@@ -1,0 +1,23 @@
+.{
+    .name = .augur,
+    .version = "0.1.0",
+    .fingerprint = 0x9f4ab948db4fe54c,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .vulcan = .{
+            .url = "git+https://git.lilithsemi.com/LilithSemi/vulcan#cf3a294ff1d2c435ac8d04f1bff8c7d2f8090d2e",
+            .hash = "vulcan-0.0.0-d6EfZAXU_QDu88VHA-gHnLfSoU-wpBkwRWrk1yJVpPFn",
+        },
+        .anvil = .{
+            .url = "git+https://git.lilithsemi.com/LilithSemi/anvil#49ab31cc5d890fa403962d433524006980cc73ca",
+            .hash = "anvil-0.1.0-RQTarcjhOADz5G9iVG_BzBt-tM_P7xmokbbhnN0y-ISO",
+        },
+    },
+    .paths = .{
+        "lib",
+        "src",
+        "build.zig",
+        "build.zig.zon",
+        "LICENSE",
+    },
+}

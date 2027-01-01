@@ -1,0 +1,49 @@
+// Two models behind one address. Start it with `augur serve --config examples/fleet.zon`.
+.{
+    .listen = "127.0.0.1:8080",
+    // All models share these threads. Leave it out to pick the number from the machine.
+    .threads = 64,
+    // Connections served at once.
+    .workers = 16,
+    // Seconds that running replies may go on after a signal to stop.
+    .stop_timeout_s = 10,
+    // Answers a request that names no model.
+    .default_model = "nemo",
+    .gpus = .{
+        .{
+            .device = 0,
+            // The driver does not report this, and two models on one device need it.
+            .memory_gib = 12,
+            // Left free for other programs.
+            .reserve_gib = 1,
+            // Seconds that a model stays, once it is placed, before another one can take its room.
+            .min_hold_s = 30,
+        },
+    },
+    .models = .{
+        .{
+            .name = "nemo",
+            .path = "/models/mistral-5-nano",
+            .slots = 2,
+            .context = 8192,
+            .gpu = .{ .device = 0 },
+            // While other models hold the gpu, a request waits. `.reject` answers 503 instead.
+            .when_full = .{ .queue = .{ .max_wait_s = 120 } },
+            .options = .{
+                .nemo_resident = true,
+                .dense_quant = .q8,
+                .expert_math = .integer,
+                .mtp = true,
+            },
+        },
+        .{
+            // Without a gpu block a model runs on the CPU.
+            .name = "glm",
+            .path = "/models/GLM-5.3-Flash-UD-IQ4_XS-00001-of-00005.gguf",
+            .slots = 3,
+            // While both models have work, glm gets two parts of the time and nemo one.
+            .weight = 2,
+            .options = .{ .pack_experts = true },
+        },
+    },
+}

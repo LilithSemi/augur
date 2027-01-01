@@ -1,0 +1,1 @@
+<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]Hi[/INST]Hello!</s>[INST]And?[/INST]Yes.</s>[INST]ok[/INST]

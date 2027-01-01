@@ -1,0 +1,2 @@
+<s>[SYSTEM_PROMPT]日本語で答えて。[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]こんにちは  世界
+[/INST]
