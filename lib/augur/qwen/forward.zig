@@ -12,6 +12,7 @@ const ngram = @import("ngram.zig");
 const Prefetch = @import("prefetch.zig").Prefetch;
 const hyper = @import("hyper.zig");
 const card_hyper = @import("card_hyper.zig");
+const CardChat = @import("card_chat.zig").CardChat;
 const delta_net = @import("delta_net.zig");
 const attention = @import("attention.zig");
 const experts = @import("experts.zig");
@@ -47,6 +48,9 @@ pub const State = struct {
     /// is read, or a pass with the delta nets on the cards failed. Such a state takes no other pass
     /// until `reset` or `copyFrom`.
     behind: bool = false,
+    /// Set while the cards have the delta nets of this chat. Those here can be older, see `gather`. The
+    /// state must not move in memory then.
+    chat: ?*CardChat = null,
     /// The scores that follow the last token with `wanted`.
     logits: []f32,
 
@@ -83,6 +87,7 @@ pub const State = struct {
     }
 
     pub fn free(self: *State) void {
+        if (self.chat) |chat| chat.release();
         const gpa = self.gpa;
         gpa.free(self.logits);
         self.table.deinit(gpa);
@@ -91,7 +96,14 @@ pub const State = struct {
         self.* = undefined;
     }
 
+    /// Brings the delta nets of this chat to the host when the cards have them. Call it before code
+    /// that reads them here.
+    pub fn gather(self: *const State, exec: *const Context) Error!void {
+        if (self.chat) |chat| try chat.bring(exec);
+    }
+
     pub fn reset(self: *State) void {
+        if (self.chat) |chat| chat.release();
         for (self.mixers) |*mixer| switch (mixer.*) {
             inline else => |*s| s.reset(),
         };
@@ -100,15 +112,31 @@ pub const State = struct {
         self.behind = false;
     }
 
-    /// Makes this state equal to `other`, which comes from the same model and fits in this one.
+    /// Makes this state equal to `other`, which comes from the same model and fits in this one. When the
+    /// cards have newer delta nets of `other`, this state is behind. `copyWith` and `gather` prevent that.
     pub fn copyFrom(self: *State, other: *const State) void {
+        self.copyParts(other, true);
+    }
+
+    /// `copyFrom`, and the delta nets that the cards have come straight from there. After an error this
+    /// state is behind.
+    pub fn copyWith(self: *State, exec: *const Context, other: *const State) Error!void {
+        const chat = other.chat orelse return self.copyFrom(other);
+        if (chat.on_host) return self.copyFrom(other);
+        self.copyParts(other, false);
+        try chat.bringTo(exec, self);
+        self.behind = other.behind;
+    }
+
+    fn copyParts(self: *State, other: *const State, deltas: bool) void {
+        if (self.chat) |chat| chat.release();
         for (self.mixers, other.mixers) |*mixer, *from| switch (mixer.*) {
-            .delta_net => |*s| s.copyFrom(&from.delta_net),
+            .delta_net => |*s| if (deltas) s.copyFrom(&from.delta_net),
             .attention => |*s| s.copyFrom(&from.attention),
         };
         self.table.copyFrom(&other.table);
         self.pos = other.pos;
-        self.behind = other.behind;
+        self.behind = other.behind or if (other.chat) |chat| !chat.on_host else false;
         @memcpy(self.logits, other.logits);
     }
 };
@@ -224,6 +252,9 @@ pub const Batch = struct {
     /// it. When it has the delta nets, passes over one text run them there too, and when it has the
     /// experts, those take their inputs from there.
     cards: ?card_hyper.CardHyper = null,
+    /// When set, passes of few rows of one chat run their delta nets on `cards` too, and the cards keep
+    /// the states of this chat between passes.
+    card_chat: ?*CardChat = null,
     delta_net: delta_net.Batch,
     attention: attention.Batch,
     experts: experts.Batch,
@@ -264,6 +295,7 @@ pub const Batch = struct {
         self.table_layer = config.ngram.layer;
         self.host_hyper = null;
         self.cards = null;
+        self.card_chat = null;
         self.prefetch = null;
         self.residual = try rows(gpa, width, flat);
         errdefer freeRows(gpa, self.residual);
@@ -425,6 +457,8 @@ const Pass = struct {
     xs_in: [][]const f32,
     ys: [][]f32,
     clock: u64,
+    /// Set when the delta nets of this pass run there.
+    chat: ?*CardChat = null,
 
     fn update(p: *Pass, at: usize, m: usize) hyper.Update {
         return .{ .res = p.residual[at..][0..m], .ys = p.batch.ys_in[at..][0..m], .gain = p.batch.inject_in[at..][0..m] };
@@ -464,6 +498,10 @@ const Pass = struct {
         const ys = p.ys[at..][0..m];
         switch (p.model.layers[l].token_mixer) {
             .delta_net => |w| {
+                if (p.chat) |chat| {
+                    try chat.step(exec, delta_slot, xs_in, ys);
+                    return batch.lap(.delta_net, &p.clock);
+                }
                 var mixers: [max_rows]*delta_net.State = undefined;
                 for (states, mixers[0..m]) |state, *mixer| mixer.* = &state.mixers[l].delta_net;
                 if (p.spares) |list| {
@@ -569,7 +607,7 @@ const Pass = struct {
     /// are one step. The n-gram table is on the host, so the residual goes there and back before its
     /// layer. At the end the host has the residual. `text` is the state of all rows when the delta nets
     /// run on the cards too. They then load its states, unless the pass before left them there, and
-    /// give them back, unless the next pass goes on.
+    /// give them back, unless the next pass goes on. With `Batch.card_chat` they stay there.
     fn runCards(p: *Pass, cards: card_hyper.CardHyper, text: ?*State, stays: bool) Error!void {
         const batch = p.batch;
         const n = p.residual.len;
@@ -580,7 +618,9 @@ const Pass = struct {
         batch.lap(.table, &p.clock);
         try cards.open(n);
         defer cards.close();
-        const loads = if (text) |state| !state.behind else false;
+        const chat = if (text != null) batch.card_chat else null;
+        const copy: u1 = if (chat) |c| c.base else 0;
+        const loads = if (text) |state| !state.behind and state.chat == null else false;
         if (text) |state| state.behind = true;
         var delta_slot: usize = 0;
         var on_host = true;
@@ -603,7 +643,7 @@ const Pass = struct {
             var at: usize = 0;
             if (there) |s| {
                 if (loads) s.settleWith(p.exec);
-                try cards.delta(p.exec, .{ .index = delta_slot, .load = if (loads) s else null, .store = if (stays) null else s });
+                try cards.delta(p.exec, .{ .index = delta_slot, .load = if (loads) s else null, .store = if (stays or chat != null) null else s, .copy = copy });
                 batch.lap(.delta_net, &p.clock);
                 delta_slot += 1;
                 try p.stepCards(cards, .{ .write_delta = true, .read = second });
@@ -620,7 +660,8 @@ const Pass = struct {
             while (at < n) : (at += together) try p.mixExperts(l, at, @min(together, n - at));
         }
         try p.stepCards(cards, .{ .write = ys, .store = p.residual });
-        if (text) |state| state.behind = stays;
+        if (text) |state| state.behind = stays and chat == null;
+        if (chat) |c| c.adopt(text.?);
     }
 
     fn stepCards(p: *Pass, cards: card_hyper.CardHyper, todo: card_hyper.Step) Error!void {
@@ -684,6 +725,7 @@ fn run(
     // The cards keep the state of one text.
     const text: ?*State = if (cards) |c| (if (c.hasDeltas() and std.mem.allEqual(*State, states, states[0])) states[0] else null) else null;
     for (states) |state| if (state.behind and !(stretch.goes_on and text != null)) return error.Malformed;
+    if (batch.cards == null or batch.card_chat == null) for (states) |state| if (state.chat != null) return error.Malformed;
     if (spares) |list| {
         if (list.len != n) return error.Malformed;
         for (states, list, 0..) |state, spare, t| {
@@ -729,7 +771,14 @@ fn run(
     // Rows that the projections take together. A pass of one block or less, or one that takes back
     // tokens, runs every block through all steps in turn.
     const wide = batch.project > block and n > block and spares == null and !per_row;
+    const chat = if (batch.cards != null) batch.card_chat else null;
+    if (chat) |c| {
+        if (try c.prepare(exec, states, if (text != null) .slab else if (cards == null and n <= block) .few else .host)) pass.chat = c;
+        batch.lap(.delta_net, &pass.clock);
+    }
+    errdefer if (chat) |c| if (c.state == states[0]) c.fail();
     if (cards) |c| try pass.runCards(c, text, stretch.stays) else try pass.runHost(wide, whole);
+    if (pass.chat) |c| c.finish(n);
     for (states) |state| state.pos += 1;
 
     var last: [max_slab][]const f32 = undefined;
@@ -787,11 +836,12 @@ pub fn keep(state: *State, spare: *Spare, k: usize) void {
     var slot: usize = 0;
     for (state.mixers) |*mixer| switch (mixer.*) {
         .delta_net => |*s| {
-            delta_net.keep(s, &spare.deltas[slot], k);
+            if (state.chat == null) delta_net.keep(s, &spare.deltas[slot], k);
             slot += 1;
         },
         .attention => |*s| s.truncate(spare.start + k),
     };
+    if (state.chat) |chat| chat.keep(k);
     state.table.keep(&spare.table, spare.tokens[0..k], spare.count);
     state.pos = spare.start + k;
 }

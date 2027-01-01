@@ -5,12 +5,12 @@
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .vulcan = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/vulcan#cf3a294ff1d2c435ac8d04f1bff8c7d2f8090d2e",
-            .hash = "vulcan-0.0.0-d6EfZAXU_QDu88VHA-gHnLfSoU-wpBkwRWrk1yJVpPFn",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/vulcan#c43651f816eeb4f8db92686636c6ad2a45ecba2e",
+            .hash = "vulcan-0.0.0-d6EfZN3l_QBp6AYMS81DiyjtrHgX8pV-roocmN5n22x0",
         },
         .anvil = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/anvil#92380483dedd9b4db17439af45398b73d3551f55",
-            .hash = "anvil-0.1.0-RQTarRCLOQBfBNn5I19bZfP1-yKlHoNCcNljSBKop6mi",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/anvil#7c6d4f39f5acb8a73db2be96c3a1a879d17d9b81",
+            .hash = "anvil-0.1.0-RQTarcrAOQAQgVA3XENDi4tdKO03N_wGJcqtwKJbJ0B7",
         },
     },
     .paths = .{

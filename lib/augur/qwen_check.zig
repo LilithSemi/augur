@@ -1,5 +1,5 @@
 //! Runs Qwen3.8-Flash-Next through Augur and compares it with recorded greedy answers.
-//! Usage: qwen-check FIRST_SHARD CONFIG RECORD.json [--steps N] [--threads N] [--slab N] [--counts] [--drafts N] [--cards LIST] [--pin] [--bf16] [--stages] [--host-hyper] [--no-copies] [--card-hyper on|off] [--card-delta on|off] [--card-experts on|off] [--expert-parts N]
+//! Usage: qwen-check FIRST_SHARD CONFIG RECORD.json [--steps N] [--threads N] [--slab N] [--counts] [--drafts N] [--cards LIST] [--pin] [--bf16] [--stages] [--host-hyper] [--no-copies] [--card-hyper on|off] [--card-delta on|off] [--card-delta-write on|off] [--card-experts on|off] [--expert-parts N]
 //! With --drafts the record is decoded with that many drafts a pass. With --cards the large matrices
 //! go on those Tenstorrent cards, such as 0,1,2,3. --slab sets the rows of a pass that reads the prompt
 //! (32 to 256, 32 is one block). Reading prints the time of each part for each token. --counts also
@@ -8,9 +8,10 @@
 //! --no-copies leaves out. The run prints the layout and the rows of the largest matrix call.
 //! --card-hyper on, with --cards, runs the hyper connections of passes over 32 rows on the cards, and
 //! the run prints their slabs, rounds and times. --card-delta puts the delta nets of these passes there
-//! too, with four cards. It is on with --card-hyper unless it says off. --card-experts lets the router
-//! and the experts of these passes take their inputs from the cards, and the run prints their times. It
-//! is as --card-delta unless it is given. --expert-parts gives each expert job of 32 rows to N tiles then
+//! too, with four cards. It is on with --card-hyper unless it says off. --card-delta-write runs
+//! the delta nets there also while the record is decoded, and prints the rounds and times of that part. It
+//! is as --card-delta unless it is given. --card-experts lets the router and the experts of these passes
+//! take their inputs from the cards, and the run prints their times. It is as --card-delta too. --expert-parts gives each expert job of 32 rows to N tiles then
 //! (1, 2, 5 or 10), and --counts also prints the rows of each expert for the program that times a round.
 //! A record has the keys `prompt_token_ids` and `generated_token_ids`.
 
@@ -54,6 +55,7 @@ pub fn main(init: std.process.Init) !void {
     var no_copies = false;
     var card_hyper = false;
     var card_delta: ?bool = null;
+    var delta_write: ?bool = null;
     var card_experts: ?bool = null;
     var expert_parts: usize = 1;
     var project: usize = forward.max_rows;
@@ -76,6 +78,8 @@ pub fn main(init: std.process.Init) !void {
             card_hyper = try isOn(it.next());
         } else if (std.mem.eql(u8, arg, "--card-delta")) {
             card_delta = try isOn(it.next());
+        } else if (std.mem.eql(u8, arg, "--card-delta-write")) {
+            delta_write = try isOn(it.next());
         } else if (std.mem.eql(u8, arg, "--card-experts")) {
             card_experts = try isOn(it.next());
         } else if (std.mem.eql(u8, arg, "--host-hyper")) {
@@ -98,6 +102,11 @@ pub fn main(init: std.process.Init) !void {
     const wants_experts = card_experts orelse card_delta orelse card_hyper;
     if (card_experts orelse false and (!card_hyper or no_copies)) {
         std.debug.print("--card-experts on needs --card-hyper on and the copies\n", .{});
+        return error.UnsupportedDeviceOptions;
+    }
+
+    if (delta_write orelse false and !(card_delta orelse card_hyper)) {
+        std.debug.print("--card-delta-write on needs --card-delta on\n", .{});
         return error.UnsupportedDeviceOptions;
     }
 
@@ -199,6 +208,18 @@ pub fn main(init: std.process.Init) !void {
     defer if (host_hyper) |*h| h.free();
     if (host_hyper) |*h| batch.host_hyper = h;
     if (card) |c| batch.cards = c.cardHyper();
+    var chat: ?qwen.card_chat.CardChat = null;
+    defer if (chat) |*c| {
+        batch.card_chat = null;
+        c.free();
+    };
+    if (delta_write orelse true) {
+        const there = if (batch.cards) |c| c.hasRows() else false;
+        if (there) {
+            chat = try .alloc(augur.huge.allocator, batch.cards.?, config);
+            batch.card_chat = &chat.?;
+        } else if (delta_write != null) return error.UnsupportedDeviceOptions;
+    }
     batch.experts_rows = width;
     const watched = watchedLayers(model.layers.len);
     var detailed: [3]qwen.experts.Counts = undefined;
@@ -232,6 +253,7 @@ pub fn main(init: std.process.Init) !void {
     var first: ?usize = null;
     var worst: f32 = 0;
     const before = if (exec.tensix) |c| c.engine.stats(.first) else augur.tensix.Stats{};
+    const deltas_before = if (exec.tensix) |c| c.engine.deltaStats() else augur.tensix.DeltaStats{};
     const write_from = std.Io.Clock.Timestamp.now(io, .awake);
     for (answer[0..count], 0..) |want, step| {
         const id: u32 = @intCast(augur.ops.argmax(state.logits));
@@ -250,6 +272,7 @@ pub fn main(init: std.process.Init) !void {
     const passes: f64 = @floatFromInt(@max(1, count));
     std.debug.print("{d} of {d} choices are those of the record, largest gap {d:.3}, {d:.1} ms for each token\n", .{ same, count, worst, since(write_from, io) / passes });
     printTime(&batch, &exec, before, passes);
+    printDeltas(&batch, &exec, deltas_before, passes);
     if (first != null and exec.tensix == null) return error.CheckFailed;
 }
 
@@ -404,6 +427,18 @@ fn printTime(batch: *const forward.Batch, exec: *const augur.Context, before: au
     }
 }
 
+/// The delta rounds of passes that write since `before`, and how the states moved.
+fn printDeltas(batch: *const forward.Batch, exec: *const augur.Context, before: augur.tensix.DeltaStats, passes: f64) void {
+    const chat = batch.card_chat orelse return;
+    const after = exec.tensix.?.engine.deltaStats();
+    const rounds: f64 = @floatFromInt(after.rounds - before.rounds);
+    var us: [3]f64 = undefined;
+    for (&us, [_]u64{ after.rows_ns - before.rows_ns, after.wait_ns - before.wait_ns, after.state_ns - before.state_ns }) |*to, ns| to.* = @as(f64, @floatFromInt(ns)) / 1e3;
+    std.debug.print("delta nets on the cards while writing: {d} passes, {d:.1} rounds a pass, rows {d:.2} wait {d:.2} states {d:.2} ms a pass, rows {d:.1} wait {d:.1} us for each round, states to the cards {d} times and back {d} times\n", .{
+        chat.passes, rounds / passes, us[0] / 1e3 / passes, us[1] / 1e3 / passes, us[2] / 1e3 / passes, us[0] / @max(1, rounds), us[1] / @max(1, rounds), chat.takes, chat.brings,
+    });
+}
+
 /// Decodes the record with drafts and prints how many tokens each pass settled.
 fn decodeDrafts(
     gpa: std.mem.Allocator,
@@ -440,6 +475,7 @@ fn decodeDrafts(
     batch.spent = @splat(0);
     if (batch.hyper.prof) |prof| prof.* = .{};
     const before = if (exec.tensix) |c| c.engine.stats(.first) else augur.tensix.Stats{};
+    const deltas_before = if (exec.tensix) |c| c.engine.deltaStats() else augur.tensix.DeltaStats{};
     var buffer: [qwen.draft.max_depth]u32 = undefined;
     const write_from = std.Io.Clock.Timestamp.now(io, .awake);
     while (made < answer.len) {
@@ -465,6 +501,7 @@ fn decodeDrafts(
         made, answer.len, passes, @as(f64, @floatFromInt(made)) / @as(f64, @floatFromInt(@max(1, passes))), ms / @as(f64, @floatFromInt(@max(1, passes))),
     });
     printTime(batch, exec, before, @floatFromInt(@max(1, passes)));
+    printDeltas(batch, exec, deltas_before, @floatFromInt(@max(1, passes)));
     var line: [96]u8 = undefined;
     std.debug.print("{s}\n", .{api.report(state, &line)});
     if (made != answer.len) return error.CheckFailed;

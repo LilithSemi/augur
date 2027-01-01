@@ -20,6 +20,7 @@ augur serve -m DIR --compute tenstorrent --cards 0,1,2,3 --cluster \
 | `--kv-cache cpu=FORMAT` | Format of the attention cache in host memory, `f32` or `bf16`. `bf16` takes half the memory. |
 | `--card-hyper on\|off` | Run the hyper connections on the cards while a prompt is read. |
 | `--card-delta on\|off` | Run the delta nets there too. This needs four cards and `--card-hyper on`. |
+| `--card-delta-write on\|off` | Run the delta nets there also while one chat writes an answer. This needs `--card-delta on` and is on with it. |
 | `--card-experts on\|off` | The router and the experts take their inputs from the cards, and the host adds the results while the cards work. This needs `--card-hyper on`. |
 
 The server reads a model only from flags. A config file for several models cannot
@@ -42,9 +43,10 @@ With `--compute tenstorrent`, each part of a prompt runs here:
 | Matrix products | cards | cards |
 | Experts | cards | cards |
 | Hyper connections | cards | host |
-| Delta nets | cards | host |
+| Delta nets | cards | cards, or the host when one pass has rows of several chats |
 | Attention scores and values | host | host |
 | Word sequence table | host | host |
 
 The last tokens of a prompt, up to 32 of them, use the path for writing. A slab with
-the tokens of several conversations keeps its delta nets on the host.
+the tokens of several conversations keeps its delta nets on the host. So does a chat that
+has just written in shared passes: it comes back to the cards with its third pass alone.

@@ -201,6 +201,18 @@ test "the card programs go on from a state of the host and leave the state and t
         for (residual, before, ys) |after, x, y| for (after, x, 0..) |a, b, i| output.add(y[i % width], a - b);
         try output.below("output", 0.01);
     }
+    // A pass that keeps two of five rows, then one that has them in front of four new ones.
+    const passes = try views(arena, try rows(arena, r, 9, width));
+    const kept = [_][]const f32{ passes[0], passes[1], passes[5], passes[6], passes[7], passes[8] };
+    const last = try rows(arena, null, 4, width);
+    try e.deltaRows(.{}, tensix.rowsStep(nets, .{ .index = 0, .from = 0, .to = 1, .xs = passes[0..5], .outs = try rows(arena, null, 5, width) }));
+    try e.deltaRows(.{}, tensix.rowsStep(nets, .{ .index = 0, .from = 0, .to = 1, .xs = &kept, .outs = last }));
+    try e.deltaRows(.{}, tensix.rowsStep(nets, .{ .index = 0, .from = 1, .to = 0, .store = &got }));
+    const ys = try rows(arena, null, kept.len, width);
+    try host.read(&want, &kept, ys);
+    var written: Error = .{};
+    for (ys[2..], last) |a, b| for (a, b) |x, y| written.add(x, y);
+    try written.below("rows", 0.01);
     want.settle();
     var matrices: Error = .{};
     for (want.s, got.s) |a, b| matrices.add(a, b);
@@ -208,5 +220,5 @@ test "the card programs go on from a state of the host and leave the state and t
     var history: Error = .{};
     for (want.conv, got.conv) |a, b| history.add(a, b);
     try history.below("history", 0.01);
-    try testing.expectEqual(@as(u64, 2), e.deltaStats().rounds);
+    try testing.expectEqual(@as(u64, 5), e.deltaStats().rounds);
 }

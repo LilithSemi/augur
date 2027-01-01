@@ -30,6 +30,8 @@ pub fn problem(args: cli.Args) ?[]const u8 {
     if (args.card_hyper != null and !std.mem.eql(u8, args.compute, "tenstorrent")) return "--card-hyper needs --compute tenstorrent";
     if (args.card_delta != null and !std.mem.eql(u8, args.compute, "tenstorrent")) return "--card-delta needs --compute tenstorrent";
     if ((args.card_delta orelse false) and !(args.card_hyper orelse true)) return "--card-delta on needs --card-hyper on";
+    if (args.card_delta_write != null and !std.mem.eql(u8, args.compute, "tenstorrent")) return "--card-delta-write needs --compute tenstorrent";
+    if ((args.card_delta_write orelse false) and !(args.card_delta orelse args.card_hyper orelse true)) return "--card-delta-write on needs --card-delta on";
     if (args.card_experts != null and !std.mem.eql(u8, args.compute, "tenstorrent")) return "--card-experts needs --compute tenstorrent";
     if ((args.card_experts orelse false) and !(args.card_hyper orelse true)) return "--card-experts on needs --card-hyper on";
     if (args.slots == 0 or args.slots > qwen_model.max_slots) return "--slots takes 1 to 32";
@@ -92,7 +94,7 @@ const Progress = struct {
             const delta_gib = @as(f64, @floatFromInt(r.delta_need)) / (1 << 30);
             switch (r.delta) {
                 .off => {},
-                .cards => try self.out.print("the delta nets run on the cards while a prompt is read, {d:.1} GiB of card memory\n", .{delta_gib}),
+                .cards => try self.out.print("the delta nets run on the cards while a prompt is read{s}, {d:.1} GiB of card memory\n", .{ if (r.delta_write) " and while one chat writes" else "", delta_gib }),
                 .hyper => try self.out.writeAll("the delta nets stay on the host, on the cards they need the hyper connections there\n"),
                 .count => try self.out.print("the delta nets stay on the host, on the cards they need {d} cards and there are {d}, see --cards\n", .{ augur.tensix.delta_cards, r.card_count }),
                 .shape => try self.out.writeAll("the delta nets stay on the host, the cards have no program for this size of model\n"),
@@ -177,6 +179,7 @@ fn open(
         .slab = args.slab,
         .hyper = args.card_hyper orelse cards,
         .delta = args.card_delta orelse args.card_hyper orelse cards,
+        .delta_write = args.card_delta_write orelse args.card_delta orelse args.card_hyper orelse cards,
         .slab_experts = args.card_experts orelse args.card_delta orelse args.card_hyper orelse cards,
         .kv_cache = if (args.kv_cache_cpu) |format| switch (format) {
             .f32 => .f32,
@@ -500,6 +503,9 @@ test "the options that Qwen lacks are named" {
         .{ .args = .{ .cards = "0" }, .text = "--cards needs" },
         .{ .args = .{ .card_delta = false }, .text = "--card-delta needs --compute" },
         .{ .args = .{ .compute = "tenstorrent", .card_hyper = false, .card_delta = true }, .text = "--card-delta on needs --card-hyper on" },
+        .{ .args = .{ .card_delta_write = false }, .text = "--card-delta-write needs --compute" },
+        .{ .args = .{ .compute = "tenstorrent", .card_hyper = false, .card_delta_write = true }, .text = "--card-delta-write on needs --card-delta on" },
+        .{ .args = .{ .compute = "tenstorrent", .card_delta = false, .card_delta_write = true }, .text = "--card-delta-write on needs --card-delta on" },
         .{ .args = .{ .card_experts = true }, .text = "--card-experts needs --compute" },
         .{ .args = .{ .compute = "tenstorrent", .card_hyper = false, .card_experts = true }, .text = "--card-experts on needs --card-hyper on" },
         .{ .args = .{ .slots = 33 }, .text = "--slots" },

@@ -7,6 +7,7 @@ pub const ngram = @import("ngram.zig");
 pub const prefetch = @import("prefetch.zig");
 pub const hyper = @import("hyper.zig");
 pub const card_hyper = @import("card_hyper.zig");
+pub const card_chat = @import("card_chat.zig");
 pub const delta_net = @import("delta_net.zig");
 pub const attention = @import("attention.zig");
 pub const experts = @import("experts.zig");
@@ -25,6 +26,7 @@ test {
     _ = @import("kernel.zig");
     _ = @import("hyper_test.zig");
     _ = @import("card_hyper_test.zig");
+    _ = @import("card_chat_test.zig");
     _ = @import("card_delta_test.zig");
     _ = @import("delta_net_test.zig");
     _ = @import("attention_test.zig");

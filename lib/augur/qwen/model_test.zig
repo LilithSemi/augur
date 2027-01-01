@@ -364,9 +364,9 @@ test "the delta nets go on the cards only with the hyper connections, four cards
     try testing.expectEqual(model.DeltaPlace.hyper, place(config, 4, .off, 0, 0));
     try testing.expectEqual(model.DeltaPlace.count, place(config, 3, .cards, 0, 0));
     // The three layers of the small model with a delta net, on each of four cards.
-    try testing.expectEqual(@as(u64, 3 * 4 * 27 << 20), model.deltaBytes(config, 4));
+    try testing.expectEqual(@as(u64, 3 * 4 * 28 << 20), model.deltaBytes(config, 4));
     const mixer = @import("vulcan-target").tensix.mixer;
-    try testing.expect(8 * @as(u64, mixer.Pages.layerBytes(.{})) <= 27 << 20);
+    try testing.expect(8 * @as(u64, mixer.Pages.layerBytes(.{})) <= 28 << 20);
     const gib = 1 << 30;
     try testing.expectEqual(model.DeltaPlace.cards, place(config, 4, .cards, 80 * gib, 128 * gib));
     try testing.expectEqual(model.DeltaPlace.memory, place(config, 4, .cards, 122 * gib, 128 * gib));

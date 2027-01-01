@@ -21,7 +21,7 @@ const testing = std.testing;
 const gpa = testing.allocator;
 const max_slab = forward.max_slab;
 
-const Fake = struct {
+pub const Fake = struct {
     model: *const loader.Model,
     shape: hyper.Shape,
     batch: hyper.Batch,
@@ -39,12 +39,16 @@ const Fake = struct {
     ys: [max_slab][]f32,
     has_x: bool = false,
     has_delta: bool = false,
-    /// The states of the delta nets on the cards, and whether a round left one there.
+    /// The states of the delta nets on the cards, the first copies and then the second ones, and whether
+    /// a round left one there.
     nets: []delta_net.State,
     live: []bool,
     net_batch: delta_net.Batch,
     net_scratch: gemv.BatchScratch,
     delta_rounds: usize = 0,
+    /// The rounds of `runRows`, and how many of them moved a state from the host or back.
+    row_rounds: usize = 0,
+    moves: usize = 0,
     expert_rounds: usize = 0,
     /// This step fails.
     fail_at: ?usize = null,
@@ -54,7 +58,7 @@ const Fake = struct {
     /// Keeps the trace of all slabs, with a line for each.
     whole_trace: bool = false,
 
-    fn init(self: *Fake, exec: *const Context, model: *const loader.Model, config: Config) !void {
+    pub fn init(self: *Fake, exec: *const Context, model: *const loader.Model, config: Config) !void {
         const shape: hyper.Shape = .fromConfig(config);
         self.* = .{ .model = model, .shape = shape, .batch = try .alloc(gpa, shape, 32), .scratch = try .alloc(gpa, exec, 32, shape.scratchCols()), .residual = undefined, .gains = undefined, .xs = undefined, .ys = undefined, .nets = undefined, .live = undefined, .net_batch = undefined, .net_scratch = undefined };
         for (&self.residual, &self.gains, &self.xs, &self.ys) |*r, *g, *x, *y| {
@@ -64,7 +68,7 @@ const Fake = struct {
             y.* = try gpa.alloc(f32, config.hidden);
         }
         const net: delta_net.Shape = .fromConfig(config);
-        self.nets = try gpa.alloc(delta_net.State, config.count(.delta_net));
+        self.nets = try gpa.alloc(delta_net.State, 2 * config.count(.delta_net));
         for (self.nets) |*s| {
             s.* = try .alloc(gpa, net);
             @memset(s.s, std.math.nan(f32));
@@ -76,7 +80,7 @@ const Fake = struct {
         self.net_scratch = try .alloc(gpa, exec, 32, net.scratchCols());
     }
 
-    fn deinit(self: *Fake) void {
+    pub fn deinit(self: *Fake) void {
         for (self.residual, self.gains, self.xs, self.ys) |r, g, x, y| {
             for ([_][]f32{ r, g, x, y }) |row| gpa.free(row);
         }
@@ -92,6 +96,62 @@ const Fake = struct {
 
     fn handle(self: *Fake) card_hyper.CardHyper {
         return .{ .ctx = self, .vtable = &.{ .open = open, .step = step, .close = close }, .most_rows = max_slab };
+    }
+
+    /// `handleDeltas`, and the cards also take few rows.
+    pub fn handleRows(self: *Fake) card_hyper.CardHyper {
+        return .{ .ctx = self, .vtable = &.{ .open = open, .step = step, .close = close, .delta = delta, .rows = rowsOf }, .most_rows = max_slab };
+    }
+
+    fn rowsOf(ctx: *anyopaque, exec: *const Context, todo: card_hyper.Rows) card_hyper.Error!void {
+        const self: *Fake = @ptrCast(@alignCast(ctx));
+        self.steps += 1;
+        self.row_rounds += 1;
+        if (self.fail_at) |at| if (self.steps == at) return error.Malformed;
+        return self.runRows(exec, todo) catch error.Malformed;
+    }
+
+    fn runRows(self: *Fake, exec: *const Context, todo: card_hyper.Rows) !void {
+        const count = self.nets.len / 2;
+        const n = todo.xs.len;
+        if (self.rows != 0 or todo.index >= count or n > 32 or todo.outs.len > n) return error.Malformed;
+        const from = @as(usize, todo.from) * count + todo.index;
+        const to = @as(usize, todo.to) * count + todo.index;
+        const net = &self.nets[to];
+        if (todo.load) |s| {
+            if (s.pending != 0) return error.Malformed;
+            net.copyFrom(s);
+        } else {
+            if (!self.live[from]) return error.Malformed;
+            if (to != from) net.copyFrom(&self.nets[from]);
+        }
+        self.moves += @intFromBool(todo.load != null or todo.store != null);
+        if (n != 0) {
+            const states: [32]*delta_net.State = @splat(net);
+            try delta_net.stepRows(exec, self.net_scratch, states[0..n], &self.net_batch, self.weightsOf(todo.index), todo.xs, self.ys[0..n]);
+            for (todo.outs, self.ys[n - todo.outs.len .. n]) |out, y| @memcpy(out, y);
+        }
+        if (todo.store) |s| try give(net, s);
+        self.live[to] = true;
+    }
+
+    fn give(net: *delta_net.State, to: *delta_net.State) !void {
+        if (to.pending != 0) return error.Malformed;
+        net.settle();
+        @memcpy(to.s, net.s);
+        @memcpy(to.conv, net.conv);
+    }
+
+    fn weightsOf(self: *const Fake, index: usize) loader.DeltaWeights {
+        var seen: usize = 0;
+        for (self.model.layers) |*layer| switch (layer.token_mixer) {
+            .delta_net => |w| {
+                if (seen == index) return w;
+                seen += 1;
+            },
+            .attention => {},
+        };
+        unreachable;
     }
 
     /// `handle` with the delta nets.
@@ -224,21 +284,16 @@ const Fake = struct {
 
     fn runDelta(self: *Fake, exec: *const Context, todo: card_hyper.Delta) !void {
         const n = self.rows;
-        if (!self.has_x or self.has_delta or todo.index >= self.nets.len) return error.Malformed;
-        if (todo.load == null and !self.live[todo.index]) return error.Malformed;
-        const net = &self.nets[todo.index];
+        const count = self.nets.len / 2;
+        if (!self.has_x or self.has_delta or todo.index >= count) return error.Malformed;
+        const place = @as(usize, todo.copy) * count + todo.index;
+        if (todo.load == null and !self.live[place]) return error.Malformed;
+        const net = &self.nets[place];
         if (todo.load) |s| {
             if (s.pending != 0) return error.Malformed;
             net.copyFrom(s);
         }
-        var seen: usize = 0;
-        const w = for (self.model.layers) |*layer| switch (layer.token_mixer) {
-            .delta_net => |w| {
-                if (seen == todo.index) break w;
-                seen += 1;
-            },
-            .attention => {},
-        } else unreachable;
+        const w = self.weightsOf(todo.index);
         const states: [32]*delta_net.State = @splat(net);
         var at: usize = 0;
         while (at < n) : (at += 32) {
@@ -247,33 +302,28 @@ const Fake = struct {
             for (views[0..m], self.xs[at..][0..m]) |*v, row| v.* = row;
             try delta_net.stepRows(exec, self.net_scratch, states[0..m], &self.net_batch, w, views[0..m], self.ys[at..][0..m]);
         }
-        if (todo.store) |s| {
-            if (s.pending != 0) return error.Malformed;
-            net.settle();
-            @memcpy(s.s, net.s);
-            @memcpy(s.conv, net.conv);
-        }
-        self.live[todo.index] = true;
+        if (todo.store) |s| try give(net, s);
+        self.live[place] = true;
         self.has_delta = true;
         try self.trace.print(gpa, "d{d}{s}{s} ", .{ todo.index, if (todo.load != null) "<" else "", if (todo.store != null) ">" else "" });
     }
 };
 
-fn textOf(tokens: []u32) void {
+pub fn textOf(tokens: []u32) void {
     for (tokens, 0..) |*t, i| t.* = @intCast((i * 7 + i / 5 + 3) % 40);
 }
 
-const window = 640;
+pub const window = 640;
 
 /// The small model, a batch on the host and one with the fake cards.
-const Pair = struct {
+pub const Pair = struct {
     small: engine_test.Small,
     threads: synthetic.Rig,
     host: forward.Batch,
     cards: forward.Batch,
     fake: Fake,
 
-    fn init(self: *Pair, project: usize) !void {
+    pub fn init(self: *Pair, project: usize) !void {
         try self.small.init();
         self.threads = try .init(gpa, 3);
         const exec = &self.threads.exec;
@@ -283,7 +333,7 @@ const Pair = struct {
         self.cards.cards = self.fake.handle();
     }
 
-    fn deinit(self: *Pair) void {
+    pub fn deinit(self: *Pair) void {
         self.fake.deinit();
         self.cards.free();
         self.host.free();
@@ -291,7 +341,7 @@ const Pair = struct {
         self.small.deinit();
     }
 
-    fn state(self: *Pair) !forward.State {
+    pub fn state(self: *Pair) !forward.State {
         return .alloc(gpa, &self.small.model, self.small.config, window);
     }
 };
@@ -462,7 +512,7 @@ fn writeBetween(deltas: bool) !void {
 
 /// Compares the two chats after they take their pending updates in. The cards leave none, so the last
 /// bits of a sum can differ.
-fn nearChat(want: *forward.State, got: *forward.State) !void {
+pub fn nearChat(want: *forward.State, got: *forward.State) !void {
     try testing.expectEqual(want.pos, got.pos);
     try testing.expect(!got.behind);
     try near(want.logits, got.logits);

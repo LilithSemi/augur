@@ -292,10 +292,11 @@ pub const Engine = struct {
         gpa.destroy(saved);
     }
 
-    fn markSave(_: *anyopaque, mark: *api.Mark, state: *api.State) void {
+    fn markSave(ptr: *anyopaque, mark: *api.Mark, state: *api.State) void {
         const saved = savedOf(mark);
         const slot = slotOf(state);
-        saved.state.copyFrom(&slot.state);
+        // After an error both states are behind, so the next pass of each fails.
+        saved.state.copyWith(&from(ptr).exec, &slot.state) catch |err| std.log.err("the states of a chat did not come from the cards: {t}", .{err});
         if (saved.draft) |*d| d.copyFrom(&slot.draft.?);
     }
 
@@ -310,11 +311,11 @@ pub const Engine = struct {
         return @ptrCast(@alignCast(mark));
     }
 
-    fn copy(_: *anyopaque, dst: *api.State, src: *const api.State) api.Error!void {
+    fn copy(ptr: *anyopaque, dst: *api.State, src: *const api.State) api.Error!void {
         const from_slot: *const Slot = @ptrCast(@alignCast(src));
         const to_slot = slotOf(dst);
         if (from_slot.state.pos > to_slot.window) return error.Full;
-        to_slot.state.copyFrom(&from_slot.state);
+        try to_slot.state.copyWith(&from(ptr).exec, &from_slot.state);
         if (to_slot.draft) |*d| d.copyFrom(&from_slot.draft.?);
     }
 

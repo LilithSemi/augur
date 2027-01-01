@@ -25,6 +25,7 @@ const draft = @import("draft.zig");
 const loader = @import("loader.zig");
 const attention = @import("attention.zig");
 const card_hyper = @import("card_hyper.zig");
+const CardChat = @import("card_chat.zig").CardChat;
 const kernel = @import("kernel.zig");
 
 const Allocator = std.mem.Allocator;
@@ -73,9 +74,12 @@ pub const Options = struct {
     /// connection on every card. When it is not possible the host runs them, see `Report.hyper`.
     hyper: bool = false,
     /// With `hyper`, passes that read a slab of one text run the delta nets on the cards too. They need
-    /// 27 MiB for each layer on every card, and leave the copies of their matrices out, which are larger.
+    /// 28 MiB for each layer on every card, and leave the copies of their matrices out, which are larger.
     /// When it is not possible the host runs them, see `Report.delta`.
     delta: bool = false,
+    /// With the delta nets on the cards, a chat that writes alone keeps its states there and its passes
+    /// of few rows run them there too.
+    delta_write: bool = false,
     /// With `hyper` and `copies`, the router and the experts of a slab take the block inputs from where
     /// the cards put them, see `Report.experts`.
     slab_experts: bool = false,
@@ -126,6 +130,8 @@ pub const Report = struct {
     /// The same for the delta nets.
     delta: DeltaPlace = .off,
     delta_need: u64 = 0,
+    /// Passes that write run the delta nets on the cards too.
+    delta_write: bool = false,
     /// Where the experts of a slab take the block inputs from.
     experts: ExpertsPlace = .off,
     /// The rows of one call of a matrix product.
@@ -378,7 +384,7 @@ pub const DeltaPlace = enum {
 };
 
 /// The bytes of a delta net on one card, a little above what Anvil takes.
-const delta_bytes: u64 = 27 << 20;
+const delta_bytes: u64 = 28 << 20;
 
 /// The card memory of the delta nets of the layers, on all cards.
 pub fn deltaBytes(config: Config, cards: usize) u64 {
@@ -579,6 +585,7 @@ pub const Model = struct {
     /// The hyper connections in host memory, for passes with few rows. Only with cards.
     host_hyper: ?forward.HostHyper,
     draft_hyper: ?forward.HostHyper,
+    card_chat: ?CardChat,
     /// The cards of `Device.cards`.
     tensix: ?*tensix.Tensix,
     cards: [tensix.max_cards]u8,
@@ -617,9 +624,11 @@ pub const Model = struct {
         self.drafter = null;
         self.host_hyper = null;
         self.draft_hyper = null;
+        self.card_chat = null;
         self.prefetch = null;
         errdefer if (self.host_hyper) |*h| h.free();
         errdefer if (self.draft_hyper) |*h| h.free();
+        errdefer if (self.card_chat) |*c| c.free();
         self.card_count = 0;
         self.project_rows = forward.max_rows;
         self.window = options.window;
@@ -699,6 +708,10 @@ pub const Model = struct {
             self.host_hyper = try .alloc(tables, &exec, self.config, self.weights.layers, self.weights.mixer);
             self.rows.host_hyper = &self.host_hyper.?;
             self.rows.cards = self.tensix.?.cardHyper();
+            if (report.delta_write) {
+                self.card_chat = try .alloc(tables, self.rows.cards.?, self.config);
+                self.rows.card_chat = &self.card_chat.?;
+            }
         }
         self.qwen = .init(exec, &self.weights, self.config, &self.rows, options.window, options.slots);
         self.qwen.kv_format = options.kv_cache;
@@ -803,6 +816,7 @@ pub const Model = struct {
                 else => return err,
             };
         }
+        report.delta_write = options.delta_write and report.delta == .cards;
         card.slab_experts = report.experts == .cards;
         report.fault_len = 0;
         report.card_bytes = card.engine.bytesUsed();
@@ -828,6 +842,7 @@ pub const Model = struct {
         self.rows.free();
         if (self.host_hyper) |*h| h.free();
         if (self.draft_hyper) |*h| h.free();
+        if (self.card_chat) |*c| c.free();
         if (self.tensix) |card| card.close();
         if (self.draft) |*d| d.deinit();
         self.weights.deinit();

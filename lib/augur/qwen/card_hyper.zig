@@ -35,6 +35,24 @@ pub const Delta = struct {
     load: ?*const delta_net.State = null,
     /// Gets the matrices and the history after the last row. It must have no pending updates.
     store: ?*delta_net.State = null,
+    /// The copy of the state on the cards that the round reads and writes, see `Rows`.
+    copy: u1 = 0,
+};
+
+/// One delta net for up to 32 rows of the host, which are one text. No slab is open.
+pub const Rows = struct {
+    index: usize,
+    /// The cards have two copies of the state of a layer. The round starts from the copy `from` and
+    /// leaves the state after the last row in `to`. When they differ, `from` stays as it is.
+    from: u1,
+    to: u1,
+    /// Without rows the state only moves.
+    xs: []const []const f32 = &.{},
+    /// The outputs of the last `outs.len` rows.
+    outs: []const []f32 = &.{},
+    /// As in `Delta`. With a load the copy `from` is not read.
+    load: ?*const delta_net.State = null,
+    store: ?*delta_net.State = null,
 };
 
 /// The experts of a block for the block inputs of the last step.
@@ -77,13 +95,14 @@ pub const CardHyper = struct {
         close: *const fn (ctx: *anyopaque) void,
         /// Null when the delta nets are on the host.
         delta: ?*const fn (ctx: *anyopaque, exec: *const Context, todo: Delta) Error!void = null,
+        rows: ?*const fn (ctx: *anyopaque, exec: *const Context, todo: Rows) Error!void = null,
         /// Null when the experts take their inputs from the host.
         experts: ?*const Experts = null,
     };
 
     /// Starts a slab. Only one is open at a time, and each needs `close`, also after an error.
-    pub fn open(self: CardHyper, rows: usize) Error!void {
-        return self.vtable.open(self.ctx, rows);
+    pub fn open(self: CardHyper, count: usize) Error!void {
+        return self.vtable.open(self.ctx, count);
     }
 
     pub fn step(self: CardHyper, exec: *const Context, todo: Step) Error!void {
@@ -98,6 +117,16 @@ pub const CardHyper = struct {
     /// `write_delta`.
     pub fn delta(self: CardHyper, exec: *const Context, todo: Delta) Error!void {
         const call = self.vtable.delta orelse return error.Malformed;
+        return call(self.ctx, exec, todo);
+    }
+
+    pub fn hasRows(self: CardHyper) bool {
+        return self.vtable.rows != null;
+    }
+
+    /// Runs a delta net between slabs.
+    pub fn rows(self: CardHyper, exec: *const Context, todo: Rows) Error!void {
+        const call = self.vtable.rows orelse return error.Malformed;
         return call(self.ctx, exec, todo);
     }
 

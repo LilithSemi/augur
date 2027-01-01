@@ -119,6 +119,10 @@ fn start(init: std.process.Init) !void {
         try sayf(io, gpa, "error: --card-delta does not go with --config, set card_delta in the options of the model\n", .{});
         std.process.exit(2);
     }
+    if (args.config != null and args.card_delta_write != null) {
+        try sayf(io, gpa, "error: --card-delta-write does not go with --config\n", .{});
+        std.process.exit(2);
+    }
     if (args.config != null and args.card_experts != null) {
         try sayf(io, gpa, "error: --card-experts does not go with --config, set card_experts in the options of the model\n", .{});
         std.process.exit(2);
@@ -154,6 +158,10 @@ fn start(init: std.process.Init) !void {
     }
     if (args.card_delta != null) {
         try sayf(io, gpa, "error: --card-delta needs a Qwen checkpoint directory\n", .{});
+        std.process.exit(2);
+    }
+    if (args.card_delta_write != null) {
+        try sayf(io, gpa, "error: --card-delta-write needs a Qwen checkpoint directory\n", .{});
         std.process.exit(2);
     }
     if (args.card_experts != null) {

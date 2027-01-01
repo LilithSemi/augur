@@ -241,6 +241,7 @@ pub const Tensix = struct {
             .step = stepSlab,
             .close = closeSlab,
             .delta = if (self.deltas != null) deltaSlab else null,
+            .rows = if (self.deltas != null) deltaRows else null,
             .experts = if (self.slab_experts) &slab_functions else null,
         };
         return .{ .ctx = self, .vtable = &self.slab_table, .most_rows = hyper_card_rows * self.cards };
@@ -271,6 +272,14 @@ pub const Tensix = struct {
         const slab = if (self.slab) |*s| s else return error.Malformed;
         slab.delta(call(exec), deltaStep(self.deltas.?, todo)) catch |err| {
             std.log.err("Tenstorrent card, delta net {d}: {t}", .{ todo.index, err });
+            return error.Malformed;
+        };
+    }
+
+    fn deltaRows(ctx: *anyopaque, exec: *const Context, todo: card_hyper.Rows) card_hyper.Error!void {
+        const self: *Tensix = @ptrCast(@alignCast(ctx));
+        self.engine.deltaRows(call(exec), rowsStep(self.deltas.?, todo)) catch |err| {
+            std.log.err("Tenstorrent card, delta net {d} with {d} rows: {t}", .{ todo.index, todo.xs.len, err });
             return error.Malformed;
         };
     }
@@ -384,6 +393,21 @@ pub fn deltaStep(set: engine.Deltas, todo: card_hyper.Delta) engine.DeltaStep {
         .index = todo.index,
         .load = if (todo.load) |s| deltaState(s) else null,
         .store = if (todo.store) |s| deltaState(s) else null,
+        .copy = todo.copy,
+    };
+}
+
+/// The round of the engine for `todo`, outside of a slab.
+pub fn rowsStep(set: engine.Deltas, todo: card_hyper.Rows) engine.DeltaRows {
+    return .{
+        .set = set,
+        .index = todo.index,
+        .from = todo.from,
+        .to = todo.to,
+        .xs = todo.xs,
+        .outs = todo.outs,
+        .load = if (todo.load) |s| deltaState(s) else null,
+        .store = if (todo.store) |s| deltaState(s) else null,
     };
 }
 
@@ -480,12 +504,12 @@ test "the cards have delta nets only after they were put there" {
     t.slab_experts = false;
     try std.testing.expect(t.cardHyper() == null);
     t.connections = @fromBackingInt(0);
-    try std.testing.expect(!t.cardHyper().?.hasDeltas());
+    try std.testing.expect(!t.cardHyper().?.hasDeltas() and !t.cardHyper().?.hasRows());
     try std.testing.expect(t.cardHyper().?.vtable.experts == null);
     t.slab_experts = true;
     try std.testing.expect(t.cardHyper().?.vtable.experts != null);
     t.deltas = @fromBackingInt(0);
-    try std.testing.expect(t.cardHyper().?.hasDeltas());
+    try std.testing.expect(t.cardHyper().?.hasDeltas() and t.cardHyper().?.hasRows());
     try std.testing.expectEqual(256, t.cardHyper().?.most_rows);
 }
 
