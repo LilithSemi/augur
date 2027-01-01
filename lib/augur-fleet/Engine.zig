@@ -193,7 +193,7 @@ pub const Engine = struct {
         seed: u64,
         count: usize,
     ) Error!Engine {
-        std.debug.assert(eng.info.max_drafts <= max_drafts);
+        std.debug.assert(eng.info.max_drafts <= augur.drafts.max_depth);
         const slots = try gpa.alloc(Slot, @max(1, count));
         errdefer gpa.free(slots);
         var made: usize = 0;
@@ -394,10 +394,8 @@ pub const Engine = struct {
             .late = false,
             .fault = null,
             .speculating = false,
+            .chooser = undefined,
             .drafts = undefined,
-            .accepted = 0,
-            .queued = 0,
-            .room = 0,
             .held = .empty,
         };
         session.sampler = try augur.sample.Sampler.init(
@@ -553,26 +551,20 @@ pub const Engine = struct {
     fn execute(self: *Engine, count: usize, single: bool, lead: ?*Session) Error!void {
         if (single or !self.eng.info.capabilities.batch) {
             std.debug.assert(count == 1);
-            if (lead) |session| if (session.speculating) {
-                session.accepted = try self.eng.stepMany(self.owners[0], self.carried[0], session.room, &session.drafts);
-                return;
-            };
+            if (lead) |session| if (session.speculating) return self.eng.stepDrafts(self.owners[0], self.carried[0], &session.ask);
             return self.eng.step(self.owners[0], self.carried[0]);
         }
         if (self.eng.info.capabilities.speculate_batch) {
-            var rooms: [max_wave]usize = undefined;
-            var outs: [max_wave][]u32 = undefined;
-            var accepted: [max_wave]usize = undefined;
+            var asks: [max_wave]augur.drafts.Ask = undefined;
             var any = false;
             std.debug.assert(count <= max_wave);
-            for (self.wave[0..count], rooms[0..count], outs[0..count]) |session, *room, *out| {
-                room.* = if (session.speculating) session.room else 0;
-                out.* = &session.drafts;
-                any = any or room.* != 0;
+            for (self.wave[0..count], asks[0..count]) |session, *ask| {
+                ask.* = if (session.speculating) session.ask else .{ .room = 0, .out = &.{} };
+                any = any or ask.room != 0;
             }
             if (any) {
-                try self.eng.stepManyBatch(self.owners[0..count], self.carried[0..count], rooms[0..count], outs[0..count], accepted[0..count]);
-                for (self.wave[0..count], accepted[0..count]) |session, got| session.accepted = got;
+                try self.eng.stepDraftsBatch(self.owners[0..count], self.carried[0..count], asks[0..count]);
+                for (self.wave[0..count], asks[0..count]) |session, ask| session.ask = ask;
                 return;
             }
         }
@@ -712,17 +704,18 @@ pub const Session = struct {
     late: bool,
     /// Left by a pass that failed, so every member of it learns rather than only the leader.
     fault: ?Error,
-    /// Whether passes draft and check tokens, which they do for greedy replies on a model with
-    /// a drafting head.
+    /// Whether passes draft and check tokens, which they do on a model with a drafting head.
     speculating: bool,
-    thought: augur.Thinking = .{},
-    /// Drafts the last pass settled, `drafts[0..accepted]`. The state holds them already, so
-    /// the reply only has to give them out, `queued` of them have gone.
-    drafts: [max_drafts]u32,
-    accepted: usize,
-    queued: usize,
-    /// The most drafts the next pass may take.
-    room: usize,
+    /// Draws the tokens of the reply. A pass that drafts calls it from the dispatch thread, while
+    /// this reply waits for the pass.
+    chooser: augur.Answer.Chooser,
+    /// Room for the drafts of `ask`.
+    drafts: [augur.drafts.max_depth]u32,
+    /// What the next pass may draft, and after the pass what it settled. The state holds the
+    /// accepted drafts already, so the reply only has to give them out.
+    ask: augur.drafts.Ask = .{ .room = 0, .out = &.{} },
+    /// How many of the accepted drafts have gone out.
+    queued: usize = 0,
     /// Bytes of a character that its token began and a later one finishes.
     held: std.ArrayList(u8),
     /// Clock readings of this reply, in nanoseconds: when it began, and when its first and its
@@ -852,7 +845,7 @@ pub const Session = struct {
         const budget = options.max_tokens orelse 0;
         if (ids.len + 1 > engine.window) return error.WindowTooSmall;
 
-        self.thought = .{};
+        var thought: augur.Thinking = .{};
         if (options.max_thinking_tokens orelse engine.max_thinking_tokens) |limit| {
             const mistral = engine.text.dialect == .mistral;
             const begin = try engine.tokenize(if (mistral) "[THINK]" else "<think>");
@@ -861,17 +854,18 @@ pub const Session = struct {
             defer engine.gpa.free(end);
             if (begin.len != 1 or end.len != 1 or begin[0] == end[0]) return error.Unsupported;
             const settings = augur.Thinking.Options{ .marks = .{ .start = begin[0], .end = end[0] }, .limit = limit };
-            self.thought = settings.begin(ids, null) catch return error.Unsupported;
+            thought = settings.begin(ids, null) catch return error.Unsupported;
         }
         if (options.seed) |seed| self.request_prng = .init(seed);
         try self.configure(options);
+        self.chooser = .{ .draw = .{ .sampler = &self.sampler }, .thought = thought, .text = engine.text };
         self.budget = if (budget == 0) null else budget;
         self.produced = 0;
         self.t_begin = tick();
         self.t_first = 0;
         self.t_last = 0;
         self.ending = .stop;
-        self.accepted = 0;
+        self.ask = .{ .room = 0, .out = &self.drafts, .judge = self.chooser.judge() };
         self.queued = 0;
         self.held.clearRetainingCapacity();
 
@@ -973,24 +967,20 @@ pub const Session = struct {
         }
 
         // A draft that the last pass settled is in the state already, so it is only given out.
-        const settled = self.queued < self.accepted;
+        const settled = self.queued < self.ask.accepted;
 
         // No lock here. The logits, the piece and the history all belong to the slot this
         // reply is holding, and `carry` takes the engine for the pass itself.
-        const token = if (settled)
-            self.drafts[self.queued]
-        else if (self.thought.force(self.produced)) |mark|
-            mark
-        else if (self.speculating)
-            augur.sample.argmaxWide(engine.eng.logits(slot.state))
+        const choice: augur.drafts.Choice = if (settled)
+            .{ .token = self.drafts[self.queued] }
         else
-            self.sampler.pick(engine.eng.logits(slot.state));
-        if (engine.text.isStop(token)) {
+            self.ask.next orelse self.chooser.choose(engine.eng.logits(slot.state));
+        if (choice.ends) {
             self.ending = .stop;
             return null;
         }
 
-        self.thought.observe(token);
+        const token = choice.token;
         self.piece.clearRetainingCapacity();
         try engine.text.decodeToken(token, false, &self.piece, engine.gpa);
         if (engine.text.holdback) try self.holdBack();
@@ -998,16 +988,18 @@ pub const Session = struct {
         if (settled) {
             self.queued += 1;
         } else {
-            self.accepted = 0;
             self.queued = 0;
             const margin = engine.eng.info.max_drafts + 3;
-            self.room = if (self.speculating and slot.history.items.len + margin < engine.window) engine.eng.info.max_drafts else 0;
-            self.room = self.thought.room(self.room);
-            if (self.budget) |limit| self.room = @min(self.room, limit - self.produced - 1);
-            try slot.history.ensureUnusedCapacity(engine.gpa, 1 + self.room);
+            var room: usize = if (self.speculating and slot.history.items.len + margin < engine.window) engine.eng.info.max_drafts else 0;
+            room = self.chooser.thought.room(room);
+            if (self.budget) |limit| room = @min(room, limit - self.produced - 1);
+            self.ask.room = room;
+            self.ask.accepted = 0;
+            self.ask.next = null;
+            try slot.history.ensureUnusedCapacity(engine.gpa, 1 + room);
             try self.carry(token);
             slot.history.appendAssumeCapacity(@intCast(token));
-            for (self.drafts[0..self.accepted]) |draft| slot.history.appendAssumeCapacity(draft);
+            for (self.drafts[0..self.ask.accepted]) |draft| slot.history.appendAssumeCapacity(draft);
         }
         self.produced += 1;
         self.t_last = tick();
@@ -1185,14 +1177,11 @@ pub const Session = struct {
             self.engine.eng.info.vocab,
             if (options.seed != null) self.request_prng.random() else self.prng.random(),
         );
-        self.speculating = self.engine.eng.info.capabilities.speculate and config.temperature <= 0;
+        self.speculating = self.engine.eng.info.capabilities.speculate;
     }
 };
 
 const unchunked_span = 64;
-
-/// Most drafts one pass may take.
-const max_drafts = 8;
 
 /// Most replies that one pass carries.
 const max_wave = 64;
@@ -1459,10 +1448,9 @@ test "server engine keeps the single draft path between shared passes" {
             const calls: *@This() = @ptrCast(@alignCast(ptr));
             calls.plain += 1;
         }
-        fn many(ptr: *anyopaque, _: *api.State, _: u32, _: usize, _: []u32) api.Error!usize {
+        fn many(ptr: *anyopaque, _: *api.State, _: u32, _: *augur.drafts.Ask) api.Error!void {
             const calls: *@This() = @ptrCast(@alignCast(ptr));
             calls.draft += 1;
-            return 0;
         }
         fn batch(ptr: *anyopaque, states: []const *api.State, _: []const u32) api.Error!void {
             const calls: *@This() = @ptrCast(@alignCast(ptr));
@@ -1473,10 +1461,10 @@ test "server engine keeps the single draft path between shared passes" {
     var table: api.Engine.VTable = undefined;
     table.step = Calls.step;
     table.step_batch = Calls.batch;
-    table.step_many = Calls.many;
+    table.step_drafts = Calls.many;
     var lead: Session = undefined;
     lead.speculating = true;
-    lead.room = 1;
+    lead.ask = .{ .room = 1, .out = &lead.drafts };
     var peer: Session = undefined;
     var wave = [_]*Session{ &lead, &peer };
     var owners = [_]*api.State{ @ptrCast(&lead), @ptrCast(&peer) };
@@ -1579,25 +1567,23 @@ test "server engine drafts for the whole wave when the model has a shared draft 
             const calls: *@This() = @ptrCast(@alignCast(ptr));
             calls.plain += states.len;
         }
-        fn many(ptr: *anyopaque, states: []const *api.State, _: []const u32, rooms: []const usize, _: []const []u32, accepted: []usize) api.Error!void {
+        fn many(ptr: *anyopaque, states: []const *api.State, _: []const u32, asks: []augur.drafts.Ask) api.Error!void {
             const calls: *@This() = @ptrCast(@alignCast(ptr));
             calls.shared += states.len;
-            @memcpy(&calls.rooms, rooms);
-            for (accepted, 0..) |*a, i| a.* = i + 1;
+            for (asks, &calls.rooms) |ask, *room| room.* = ask.room;
+            for (asks, 0..) |*ask, i| ask.accepted = i + 1;
         }
     };
     var calls = Calls{};
     var table: api.Engine.VTable = undefined;
     table.step_batch = Calls.batch;
-    table.step_many_batch = Calls.many;
+    table.step_drafts_batch = Calls.many;
     var lead: Session = undefined;
     lead.speculating = true;
-    lead.room = 3;
-    lead.accepted = 0;
+    lead.ask = .{ .room = 3, .out = &lead.drafts };
     var peer: Session = undefined;
     peer.speculating = false;
-    peer.room = 2;
-    peer.accepted = 0;
+    peer.ask = .{ .room = 2, .out = &peer.drafts };
     var wave = [_]*Session{ &lead, &peer };
     var owners = [_]*api.State{ @ptrCast(&lead), @ptrCast(&peer) };
     var tokens = [_]u32{ 4, 7 };
@@ -1614,8 +1600,8 @@ test "server engine drafts for the whole wave when the model has a shared draft 
     engine.carried = &tokens;
     try engine.run(2);
     try testing.expectEqual(Calls{ .plain = 0, .shared = 2, .rooms = .{ 3, 0 } }, calls);
-    try testing.expectEqual(@as(usize, 1), lead.accepted);
-    try testing.expectEqual(@as(usize, 2), peer.accepted);
+    try testing.expectEqual(@as(usize, 1), lead.ask.accepted);
+    try testing.expectEqual(@as(usize, 2), peer.ask.accepted);
     // Nobody drafts, so the pass is a plain one.
     lead.speculating = false;
     try engine.run(2);

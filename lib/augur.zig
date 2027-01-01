@@ -45,6 +45,8 @@ pub const gdp = @import("augur/gdp.zig");
 pub const nemo = @import("augur/nemo.zig");
 pub const nemo_ids = @import("augur/nemo_ids.zig");
 pub const Thinking = @import("augur/Thinking.zig");
+pub const Answer = @import("augur/Answer.zig");
+pub const drafts = @import("augur/drafts.zig");
 pub const nemo_batch = @import("augur/nemo_batch.zig");
 pub const nemo_mtp = @import("augur/nemo_mtp.zig");
 pub const nemo_spec = @import("augur/nemo_spec.zig");
@@ -101,6 +103,8 @@ test {
     _ = @import("augur/nemo_quant_test.zig");
     _ = @import("augur/nemo_ids.zig");
     _ = Thinking;
+    _ = drafts;
+    _ = @import("augur/Answer_test.zig");
     _ = @import("augur/pool.zig");
     _ = @import("augur/perf_map.zig");
     _ = @import("augur/jit.zig");

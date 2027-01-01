@@ -139,7 +139,7 @@ pub const Glm = struct {
         try hybrid.batchLogits(owners, chunk, self.shape, self.weights);
     }
 
-    fn stepMany(_: *anyopaque, _: *engine.State, _: u32, _: usize, _: []u32) engine.Error!usize {
+    fn stepDrafts(_: *anyopaque, _: *engine.State, _: u32, _: *@import("drafts.zig").Ask) engine.Error!void {
         return error.Unsupported;
     }
 
@@ -183,7 +183,7 @@ pub const Glm = struct {
         .finish = finish,
         .step = step,
         .step_batch = stepBatch,
-        .step_many = stepMany,
+        .step_drafts = stepDrafts,
         .mark_create = markCreate,
         .mark_destroy = markDestroy,
         .mark_save = markSave,

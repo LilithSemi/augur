@@ -73,7 +73,7 @@ pub const Sampler = struct {
     }
 
     pub fn pick(self: *Sampler, logits: []const f32) u32 {
-        if (self.config.temperature <= 0) return argmax(logits);
+        if (self.config.temperature <= 0) return argmaxWide(logits);
         const whole = self.config.top_k == 0 and (self.config.top_p <= 0 or self.config.top_p >= 1);
         if (whole and self.config.min_p <= 0) {
             return drawFull(logits, self.config.temperature, self.random).token;

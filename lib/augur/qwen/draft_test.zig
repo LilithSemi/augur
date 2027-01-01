@@ -3,6 +3,7 @@ const api = @import("../engine.zig");
 const sample = @import("../sample.zig");
 const attention = @import("attention.zig");
 const draft = @import("draft.zig");
+const shared = @import("../drafts.zig");
 const rig_test = @import("engine_test.zig");
 const synthetic = @import("synthetic_test.zig");
 const engine_qwen = @import("engine.zig");
@@ -50,6 +51,14 @@ fn drafted(e: api.Engine, state: *api.State, prompt: []const u32, out: []u32, ro
     }
 }
 
+/// A shared pass in which each chat takes its best tokens.
+pub fn manyBatch(e: api.Engine, states: []const *api.State, tokens: []const u32, rooms: []const usize, outs: []const []u32, accepted: []usize) !void {
+    var asks: [32]shared.Ask = undefined;
+    for (asks[0..states.len], rooms, outs) |*ask, room, out| ask.* = .{ .room = room, .out = out };
+    try e.stepDraftsBatch(states, tokens, asks[0..states.len]);
+    for (asks[0..states.len], accepted) |ask, *to| to.* = ask.accepted;
+}
+
 test "drafts of every depth give the tokens of plain decoding" {
     var seen: [draft.max_depth + 1]usize = @splat(0);
     for ([_]usize{ 0, 2 }, [_]attention.KvFormat{ .f32, .bf16 }) |threads, format| {
@@ -81,31 +90,48 @@ test "drafts of every depth give the tokens of plain decoding" {
     try testing.expect(seen[3] > 0);
 }
 
-test "a chat stops to draft when the layer is unsure, and the tokens stay the same" {
-    var seen: [draft.max_depth + 1]usize = @splat(0);
+test "a chat drafts less when rows are dear, and the tokens stay the same" {
     var drafts: [3]u64 = @splat(0);
-    // No cost takes all drafts, and a cost over one takes none.
-    for ([_]f32{ 0, 0.1, 5 }, &drafts) |cost, *count| {
+    // The share of a pass without drafts that one more row takes.
+    for ([_]f64{ 0, 0.4, 3 }, &drafts) |share, *count| {
+        var costs: shared.Costs = .{};
+        for (0..100) |i| costs.observe(.{
+            .rows = 1 + i % 2,
+            .drafts = 1,
+            .tokens = 1,
+            .draft_ns = 1,
+            .pass_ns = @intFromFloat(1e6 * (1 + share * @as(f64, @floatFromInt(i % 2)))),
+        });
         var rig: Rig = undefined;
         try rig.initWith(2, 1, vocab, 4);
         defer rig.deinit();
-        rig.drafter.?.row_cost = cost;
+        rig.drafter.?.adaptive = true;
         const e = rig.qwen.interface();
         for (prompts) |prompt| {
-            var want: [20]u32 = undefined;
-            var got: [20]u32 = undefined;
             const a = try e.create(gpa, rig_test.limit);
             defer e.destroy(gpa, a);
             const b = try e.create(gpa, rig_test.limit);
             defer e.destroy(gpa, b);
-            try plain(e, a, prompt, &want);
-            try drafted(e, b, prompt, &got, 4, &seen);
-            try testing.expectEqualSlices(u32, &want, &got);
+            try e.prefill(a, prompt);
+            try e.prefill(b, prompt);
+            for (0..10) |_| {
+                // The passes of the test take other times.
+                rig.drafter.?.costs = costs;
+                const token = sample.argmaxWide(e.logits(b));
+                var buffer: [draft.max_depth]u32 = undefined;
+                const got = try e.stepMany(b, token, 4, &buffer);
+                try e.step(a, token);
+                for (buffer[0..got]) |id| {
+                    try testing.expectEqual(sample.argmaxWide(e.logits(a)), id);
+                    try e.step(a, id);
+                }
+                try testing.expectEqualSlices(f32, e.logits(a), e.logits(b));
+                if (engine_qwen.Engine.concrete(b).pos + 5 > rig_test.limit) break;
+            }
             count.* += engine_qwen.Engine.draftOf(b).?.drafts;
         }
     }
     try testing.expect(drafts[0] > drafts[1] and drafts[1] > drafts[2]);
-    try testing.expectEqual(0, drafts[2]);
 }
 
 test "several chats draft in one pass and each gives the tokens of plain decoding" {
@@ -154,7 +180,7 @@ test "several chats draft in one pass and each gives the tokens of plain decodin
         }
         if (n == 0) break;
         var accepted: [3]usize = undefined;
-        try e.stepManyBatch(live[0..n], tokens[0..n], asked[0..n], outs[0..n], accepted[0..n]);
+        try manyBatch(e, live[0..n], tokens[0..n], asked[0..n], outs[0..n], accepted[0..n]);
         for (0..n) |k| {
             const i = index[k];
             seen[accepted[k]] += 1;
@@ -187,7 +213,7 @@ test "a pass that has more chats than rows for drafts gives fewer drafts" {
     var rooms: [8]usize = @splat(4);
     var accepted: [8]usize = undefined;
     // The width of the rows is 8, so eight chats have no room for drafts.
-    try e.stepManyBatch(&states, &tokens, &rooms, &outs, &accepted);
+    try manyBatch(e, &states, &tokens, &rooms, &outs, &accepted);
     for (accepted) |a| try testing.expectEqual(@as(usize, 0), a);
     for (states) |state| try testing.expectEqual(prompts[0].len + 1, engine_qwen.Engine.concrete(state).pos);
 }

@@ -720,8 +720,8 @@ pub const Model = struct {
             if (self.tensix != null) {
                 self.draft_hyper = try .alloc(tables, &exec, self.config, (&d.layer)[0..1], d.mixer);
                 self.drafter.?.host_hyper = &self.draft_hyper.?;
-                self.drafter.?.row_cost = draft.card_row_cost;
             }
+            self.drafter.?.adaptive = true;
             try self.qwen.enableDrafts(&self.drafter.?, options.drafts);
         }
         errdefer if (self.drafter) |*d| d.free();

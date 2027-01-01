@@ -541,6 +541,7 @@ pub const Model = struct {
         }
         if (full) reached(options, report, .device_model);
         self.nemo = .init(context, &self.weights, self.config, if (self.head) |*w| w else null, options.draft_depth orelse 1, 0);
+        self.nemo.adaptive = true;
         if (self.device_model) |*m| self.nemo.device_model = m;
         if (self.rows) |*batch| self.nemo.useRows(batch, @intCast(options.device.tenstorrent.slots));
         if (self.kernels) |*k| self.nemo.kernels = k;

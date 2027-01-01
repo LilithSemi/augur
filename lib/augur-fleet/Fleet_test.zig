@@ -653,11 +653,11 @@ test "server engine rebuilds its wave after moving a model and resets thought st
     defer engine.close(session);
     _ = try session.start("[THINK]", .{ .max_tokens = 1 });
     try testing.expectEqualStrings("2 ", (try session.next()).?);
-    try testing.expectEqual(0, session.thought.forced_index.?);
+    try testing.expectEqual(0, session.chooser.thought.forced_index.?);
     session.backend().finished(.length);
     _ = try session.start("[THINK]", .{ .max_tokens = 1, .max_thinking_tokens = 3 });
     _ = try session.next();
-    try testing.expectEqual(null, session.thought.forced_index);
+    try testing.expectEqual(null, session.chooser.thought.forced_index);
     session.backend().finished(.length);
 }
 
@@ -780,4 +780,133 @@ test "a fleet that does not lower the clock keeps it full" {
     std.Io.sleep(io, .fromMilliseconds(300), .awake) catch {};
     try testing.expect(cards.isFull());
     try testing.expectEqual(1, cards.calls.load(.monotonic));
+}
+
+/// As `Digits`, but the token 3 ends a turn.
+const Ending = struct {
+    fn stop(_: *anyopaque, id: u32) bool {
+        return id == 3;
+    }
+    const vtable: api.Text.VTable = .{ .tokenize = Digits.tokenize, .prompt = Digits.prompt, .decode_token = Digits.decode, .is_stop = stop, .render = Digits.render };
+    const side: api.Text = .{ .ptr = &Digits.nothing, .vtable = &vtable, .reasoning_opens = false, .features = .{ .tools = false, .reasoning = false } };
+};
+
+const Options = serve.options.Options;
+
+const wishes = [_]Options{
+    .{ .max_tokens = 12, .seed = 7, .temperature = 0.6, .top_k = 3, .top_p = 0.95 },
+    .{ .max_tokens = 12, .seed = 11, .temperature = 1, .top_k = 0, .top_p = 1, .min_p = 0 },
+    .{ .max_tokens = 9, .seed = 5, .temperature = 1.4, .top_k = 0, .top_p = 1, .min_p = 0.05 },
+    .{ .max_tokens = 12, .temperature = 0 },
+};
+
+/// The pieces of one reply, each on its own line.
+fn piecesOf(engine: *@import("Engine.zig").Engine, prompt: []const u8, options: Options) ![]u8 {
+    const session = try engine.open();
+    defer engine.close(session);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    _ = try session.start(prompt, options);
+    while (try session.next()) |piece| try out.print(gpa, "{s}\n", .{piece});
+    try out.print(gpa, "{t}", .{session.ending});
+    return out.toOwnedSlice(gpa);
+}
+
+test "replies of every temperature share drafting passes and read as without drafts" {
+    const Rig = augur.qwen.test_rig.Rig;
+    const window = 32;
+    for ([_]api.Text{ Digits.side, Digits.side, Ending.side }, [_]bool{ false, true, false }) |side, adaptive| {
+        var want: [wishes.len][]u8 = undefined;
+        {
+            var plain: Rig = undefined;
+            try plain.initWith(0, 2, 9, 0);
+            defer plain.deinit();
+            var fleet: Fleet = .init(gpa, io, null);
+            defer fleet.deinit();
+            _ = try fleet.adopt(.bare, plain.qwen.interface(), side, .{ .name = "qwen", .window = window, .slots = 2, .defaults = greedy });
+            const running: Running = try .start(&fleet);
+            defer running.end();
+            for (wishes, &want) |wish, *text| text.* = try piecesOf(&fleet.find("qwen").?.engine, "abc", wish);
+        }
+        defer for (want) |text| gpa.free(text);
+
+        var drafting: Rig = undefined;
+        try drafting.initWith(2, 2, 9, 3);
+        defer drafting.deinit();
+        drafting.drafter.?.adaptive = adaptive;
+        var fleet: Fleet = .init(gpa, io, null);
+        defer fleet.deinit();
+        _ = try fleet.adopt(.bare, drafting.qwen.interface(), side, .{ .name = "qwen", .window = window, .slots = 2, .defaults = greedy });
+        const running: Running = try .start(&fleet);
+        defer running.end();
+        const engine = &fleet.find("qwen").?.engine;
+
+        const Client = struct {
+            engine: @TypeOf(engine),
+            first: usize,
+            want: []const []u8,
+            failure: ?anyerror = null,
+
+            fn drive(self: *@This()) void {
+                for (0..wishes.len) |i| self.once((self.first + i) % wishes.len) catch |err| {
+                    self.failure = err;
+                };
+            }
+
+            fn once(self: *@This(), i: usize) !void {
+                const got = try piecesOf(self.engine, "abc", wishes[i]);
+                defer gpa.free(got);
+                try testing.expectEqualStrings(self.want[i], got);
+            }
+        };
+        // On a busy machine the two chats can miss each other, so they get more rounds.
+        for (0..50) |_| {
+            var clients: [2]Client = undefined;
+            var threads: [2]std.Thread = undefined;
+            for (&clients, &threads, 0..) |*client, *thread, i| {
+                client.* = .{ .engine = engine, .first = i, .want = &want };
+                thread.* = try .spawn(.{}, Client.drive, .{client});
+            }
+            for (threads) |thread| thread.join();
+            for (clients) |client| if (client.failure) |err| return err;
+            if (drafting.qwen.shared_passes > 0) break;
+        } else return error.NoSharedPass;
+        var accepted: u64 = 0;
+        for (engine.slots) |slot| {
+            // The next prompt relies on the history, so it has to say what the state holds.
+            try testing.expectEqual(slot.history.items.len, augur.qwen.engine.Engine.concrete(slot.state).pos);
+            accepted += augur.qwen.engine.Engine.draftOf(slot.state).?.accepted;
+        }
+        // The times of this small model can say that drafts do not pay.
+        try testing.expect(adaptive or accepted > 0);
+    }
+}
+
+test "a client that leaves inside the accepted drafts does not disturb the next reply" {
+    var rig: augur.qwen.test_rig.Rig = undefined;
+    try rig.initWith(0, 1, 9, 3);
+    defer rig.deinit();
+    var fleet: Fleet = .init(gpa, io, null);
+    defer fleet.deinit();
+    _ = try fleet.adopt(.bare, rig.qwen.interface(), Digits.side, .{ .name = "qwen", .window = 32, .slots = 1, .defaults = greedy });
+    const running: Running = try .start(&fleet);
+    defer running.end();
+    const engine = &fleet.find("qwen").?.engine;
+    const want = try piecesOf(engine, "abc", wishes[1]);
+    defer gpa.free(want);
+    var inside: usize = 0;
+    for (1..10) |count| {
+        const session = try engine.open();
+        defer engine.close(session);
+        _ = try session.start("abc", wishes[1]);
+        // A stop string ends a reply this way too.
+        for (0..count) |_| _ = try session.next();
+        inside += @intFromBool(session.queued < session.ask.accepted);
+        session.backend().finished(.stop);
+        try testing.expectEqual(engine.slots[0].history.items.len, augur.qwen.engine.Engine.concrete(engine.slots[0].state).pos);
+        const got = try piecesOf(engine, "abc", wishes[1]);
+        defer gpa.free(got);
+        try testing.expectEqualStrings(want, got);
+    }
+    try testing.expect(inside > 0);
 }

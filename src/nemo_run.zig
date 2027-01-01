@@ -120,7 +120,7 @@ fn open(
         complain(io, "error: --nemo-resident requires --compute nvidia --dense-quant q8, q8+head, q4 or q4+head --expert-math integer, window <=8192 and optional --mtp depth 1\n", .{});
         return error.Unsupported;
     }
-    const slots: usize = if (args.serve != null) @max(1, args.slots) else if (cards and args.requests != null and !args.score_ids) @max(1, args.slots) else if (args.requests != null and args.nemo_resident and !args.score_ids and args.slots >= augur.engine_nemo.resident.batch_min) args.slots else if (args.requests != null) 2 else 1;
+    const slots: usize = if (args.serve != null) @max(1, args.slots) else if (cards and args.requests != null and args.mtp) 1 else if (cards and args.requests != null and !args.score_ids) @max(1, args.slots) else if (args.requests != null and args.nemo_resident and !args.score_ids and !args.mtp and args.slots >= augur.engine_nemo.resident.batch_min) args.slots else if (args.requests != null) 2 else 1;
     if (args.nemo_resident and slots > nemo_model.full_slots) {
         complain(io, "error: --nemo-resident supports at most {d} slots\n", .{nemo_model.full_slots});
         return error.Unsupported;
@@ -289,13 +289,9 @@ fn run(
     prompt_text: []const u8,
 ) !void {
     const ids_mode = args.prompt_ids != null or args.requests != null;
-    if (args.mtp) {
-        const temp = if (ids_mode) args.temp orelse 1.0 else args.temp orelse 0;
-        const reason: ?[]const u8 = if (args.requests != null) "does not serve request files" else if (temp > 0) "needs greedy decoding, pass --temp 0" else if (args.logprobs or args.score_ids) "does not give log probabilities" else null;
-        if (reason) |text| {
-            complain(io, "error: --mtp {s}\n", .{text});
-            return error.InvalidMtp;
-        }
+    if (args.mtp and args.score_ids) {
+        complain(io, "error: --mtp does not go with --score-ids, which draws no tokens\n", .{});
+        return error.InvalidMtp;
     }
     const terminal = std.Io.File.stdout().isTty(io) catch false;
     var out_buffer: [output.block_size]u8 = undefined;
@@ -368,19 +364,16 @@ fn run(
     defer logprobs.deinit(gpa);
     const t_decode = clock(io, .awake);
     const options: Generation = .{
-        .temperature = if (ids_mode) args.temp orelse 1.0 else if (args.nemo_resident) args.temp orelse 0 else 0,
+        .temperature = args.temp orelse if (ids_mode) 1.0 else 0,
         .seed = args.seed orelse 0,
         .keep_eos = ids_mode,
         .logprobs = args.logprobs,
         .min_p = args.min_p orelse 0,
+        .drafting = args.mtp,
     };
     const settings = augur.Thinking.Options{ .limit = args.max_thinking_tokens, .marks = if (args.max_thinking_tokens != null) try marks(&model.tekken.?) else null };
     var thought = try settings.begin(ids, null);
-    if (args.mtp) {
-        try generateMtp(gpa, api, handle, budget, options.keep_eos, &out, &thought);
-    } else {
-        try generate(gpa, api, handle, budget, options, &out, &logprobs, &thought);
-    }
+    try generate(gpa, api, handle, budget, options, &out, &logprobs, &thought);
     const decode_ms = millis(t_decode, clock(io, .awake));
 
     if (text) |t| {
@@ -426,6 +419,7 @@ const Generation = struct {
     keep_eos: bool,
     logprobs: bool,
     min_p: f32 = 0,
+    drafting: bool = false,
     /// Takes the log probabilities after the `min_p` cutoff, one for each of `logprobs`.
     sampled: ?*std.ArrayList(f32) = null,
 };
@@ -446,58 +440,24 @@ fn generate(
     thought: *augur.Thinking,
 ) !void {
     var prng = std.Random.DefaultPrng.init(options.seed);
-
-    while (ids.items.len < budget) {
-        const logits = api.logits(state);
-        const greedy = options.temperature <= 0 and !options.logprobs;
-        const drawn = if (greedy) augur.sample.Drawn{ .token = thought.force(ids.items.len) orelse augur.sample.argmaxWide(logits), .logprob = 0 } else thought.draw(ids.items.len, logits, options.temperature, options.min_p, prng.random());
-        const next = drawn.token;
-        thought.observe(next);
-        if (options.logprobs) try logprobs.append(gpa, drawn.logprob);
-        if (options.sampled) |list| try list.append(gpa, drawn.cut_logprob);
-        if (next == tokenizer.Tekken.eos_id) {
-            if (options.keep_eos) try ids.append(gpa, next) else if (options.logprobs) _ = logprobs.pop();
+    try ids.ensureUnusedCapacity(gpa, budget);
+    if (options.logprobs) try logprobs.ensureUnusedCapacity(gpa, budget);
+    if (options.sampled) |list| try list.ensureUnusedCapacity(gpa, budget);
+    var chooser: augur.Answer.Chooser = .{
+        .draw = .{ .cut = .{ .temperature = options.temperature, .min_p = options.min_p, .random = prng.random() } },
+        .thought = thought.*,
+        .stop = tokenizer.Tekken.eos_id,
+        .logprobs = if (options.logprobs) logprobs else null,
+        .cut_logprobs = options.sampled,
+    };
+    defer thought.* = chooser.thought;
+    var answer: augur.Answer = .{ .engine = api, .state = state, .chooser = &chooser, .budget = budget, .drafting = options.drafting };
+    while (try answer.next()) |token| {
+        if (answer.stopped and !options.keep_eos) {
+            if (options.logprobs) _ = logprobs.pop();
             break;
         }
-        try ids.append(gpa, next);
-        if (ids.items.len == budget) break;
-        try api.step(state, next);
-    }
-}
-
-/// Greedy decoding with the multi token prediction head. It gives the ids that `generate`
-/// gives at temperature zero.
-fn generateMtp(
-    gpa: std.mem.Allocator,
-    api: augur.engine.Engine,
-    state: *augur.engine.State,
-    budget: usize,
-    keep_eos: bool,
-    ids: *std.ArrayList(u32),
-    thought: *augur.Thinking,
-) !void {
-    var owed = thought.force(0) orelse augur.sample.argmaxWide(api.logits(state));
-    var drafts: [augur.nemo_spec.max_depth]u32 = undefined;
-    while (ids.items.len < budget) {
-        if (owed == tokenizer.Tekken.eos_id) {
-            if (keep_eos) try ids.append(gpa, owed);
-            return;
-        }
-        try ids.append(gpa, owed);
-        thought.observe(owed);
-        if (ids.items.len == budget) return;
-        const room = thought.room(@min(budget - ids.items.len - 1, api.info.max_drafts));
-        const accepted = try api.stepMany(state, owed, room, &drafts);
-        for (drafts[0..accepted]) |draft| {
-            if (draft == tokenizer.Tekken.eos_id) {
-                if (keep_eos) try ids.append(gpa, draft);
-                return;
-            }
-            try ids.append(gpa, draft);
-            thought.observe(draft);
-            if (ids.items.len == budget) return;
-        }
-        owed = thought.force(ids.items.len) orelse augur.sample.argmaxWide(api.logits(state));
+        ids.appendAssumeCapacity(token);
     }
 }
 
@@ -632,11 +592,11 @@ fn serveRequests(
         break :blk sink_file.?.writerStreaming(io, &sink_buffer);
     } else std.Io.File.stdout().writerStreaming(io, &sink_buffer);
     defer sink.interface.flush() catch {};
-    if (args.slots >= (if (std.mem.eql(u8, args.compute, "tenstorrent")) @as(u32, 2) else augur.engine_nemo.resident.batch_min) and api.info.capabilities.batch and !args.score_ids) return augur.engine_nemo.requests.run(gpa, api, requests.items, &sink.interface, window, args.tokens orelse 256, args.temp orelse 1.0, args.min_p orelse 0, thinking);
+    if (args.slots >= (if (std.mem.eql(u8, args.compute, "tenstorrent")) @as(u32, 2) else augur.engine_nemo.resident.batch_min) and api.info.capabilities.batch and !args.score_ids and !args.mtp) return augur.engine_nemo.requests.run(gpa, api, requests.items, &sink.interface, window, args.tokens orelse 256, args.temp orelse 1.0, args.min_p orelse 0, thinking);
     const work = try api.create(gpa, window);
     defer api.destroy(gpa, work);
-    const saved = try api.create(gpa, window);
-    defer api.destroy(gpa, saved);
+    const saved = if (api.info.capabilities.copy) try api.create(gpa, window) else null;
+    defer if (saved) |state| api.destroy(gpa, state);
     var saved_prompt: []const u32 = &.{};
 
     var ids: std.ArrayList(u32) = .empty;
@@ -660,14 +620,14 @@ fn serveRequests(
             api.reset(work);
             try api.prefill(work, prompt);
             saved_prompt = &.{};
-            const shared = at + 1 < requests.items.len and
+            const shared = saved != null and at + 1 < requests.items.len and
                 std.mem.eql(u32, prompt, requests.items[at + 1].prompt_token_ids);
             if (shared) {
-                try api.copy(saved, work);
+                try api.copy(saved.?, work);
                 saved_prompt = prompt;
             }
         } else {
-            try api.copy(work, saved);
+            try api.copy(work, saved.?);
             shared_prefill = true;
         }
         const t_decode = clock(io, .awake);
@@ -691,6 +651,7 @@ fn serveRequests(
             .keep_eos = true,
             .logprobs = true,
             .min_p = min_p,
+            .drafting = args.mtp,
             .sampled = &sampled,
         }, &ids, &logprobs, &thought);
         try augur.nemo_ids.writeResponse(&sink.interface, request.id, ids.items, logprobs.items, if (min_p > 0) sampled.items else null, thought.forced_index);
@@ -702,6 +663,8 @@ fn serveRequests(
         complain(io, "request {s}: prefill {d:.0} ms, decode {d:.1} ms per token, {d} tokens, shared prefill {s}\n", .{
             id_line.written(), prefill_ms, decode_ms / @as(f64, @floatFromInt(@max(ids.items.len, 1))), ids.items.len, if (shared_prefill) "yes" else "no",
         });
+        var line: [512]u8 = undefined;
+        if (args.mtp) complain(io, "{s}\n", .{api.report(work, &line)});
     }
     try sink.interface.flush();
 }
@@ -767,7 +730,7 @@ test "thinking limit matches the cut prompt on a tiny model" {
         var result: std.ArrayList(u32) = .empty;
         defer result.deinit(a);
         var bounded = try setting.begin(prompt, null);
-        try generateMtp(a, engine, handle, 7, true, &result, &bounded);
+        try generate(a, engine, handle, 7, .{ .seed = 0, .temperature = 0, .keep_eos = true, .logprobs = false, .drafting = true }, &result, &scores, &bounded);
         try std.testing.expectEqualSlices(u32, cut.items, result.items);
         try std.testing.expectEqual(2, bounded.forced_index.?);
     }

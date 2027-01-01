@@ -18,6 +18,7 @@ const nemo = @import("nemo.zig");
 const nemo_batch = @import("nemo_batch.zig");
 const nemo_spec = @import("nemo_spec.zig");
 const sample = @import("sample.zig");
+const drafts = @import("drafts.zig");
 const NemoConfig = @import("NemoConfig.zig").NemoConfig;
 
 const Allocator = std.mem.Allocator;
@@ -31,9 +32,11 @@ pub const Nemo = struct {
     exec: Context,
     model: *const loader.NemoModel,
     config: NemoConfig,
-    /// The drafting head. When set, every state carries a head cache, and `stepMany` drafts.
+    /// The drafting head. When set, every state carries a head cache, and `stepDrafts` drafts.
     mtp: ?*const loader.MtpWeights,
     depth: usize,
+    /// Lets a state choose its number of drafts, up to `depth`.
+    adaptive: bool = false,
     context: u64,
     /// Replaces the routed experts of the checkpoint in every state, for tests.
     experts: ?nemo.ExpertProvider = null,
@@ -146,6 +149,7 @@ pub const Nemo = struct {
         slot.spec = null;
         if (self.device_model) |owner| {
             slot.gpu = resident.Slot.create(gpa, &self.exec, owner, self.model, self.config, self.mtp, self.kernels orelse return error.Unsupported, window) catch |err| return deviceError(err);
+            slot.gpu.?.adaptive = self.adaptive;
             return @ptrCast(slot);
         }
         slot.state = try nemo.State.alloc(gpa, &self.exec, self.model, self.config, window);
@@ -158,6 +162,7 @@ pub const Nemo = struct {
         if (slot.spec) |*spec| {
             if (self.kernels) |kernels| try spec.useInteger(&slot.state, kernels);
             if (self.head_experts) |provided| spec.head.experts = provided;
+            spec.adaptive = self.adaptive;
         }
         return @ptrCast(slot);
     }
@@ -230,11 +235,12 @@ pub const Nemo = struct {
         const self = from(ptr);
         const slot = slotOf(state);
         if (slot.gpu) |gpu| {
-            _ = gpu.step(token, 0, &.{}) catch |err| return deviceError(err);
-            return;
+            var ask: drafts.Ask = .{ .room = 0, .out = &.{} };
+            return gpu.step(token, &ask) catch |err| deviceError(err);
         }
         if (slot.spec) |*spec| {
-            _ = try spec.step(&slot.state, self.model, token, 0);
+            var ask: drafts.Ask = .{ .room = 0, .out = &.{} };
+            return spec.step(&slot.state, self.model, token, &ask);
         } else if (self.rows) |rows| {
             const one: [1]*nemo.State = .{&slot.state};
             return nemo_batch.forwardChats(rows, &one, self.model, &.{token});
@@ -258,14 +264,12 @@ pub const Nemo = struct {
         resident.stepBatch(owner, slots[0..states.len], tokens) catch |err| return deviceError(err);
     }
 
-    fn stepMany(ptr: *anyopaque, state: *engine.State, token: u32, room: usize, out: []u32) engine.Error!usize {
+    fn stepDrafts(ptr: *anyopaque, state: *engine.State, token: u32, ask: *drafts.Ask) engine.Error!void {
         const self = from(ptr);
         const slot = slotOf(state);
-        if (slot.gpu) |gpu| return gpu.step(token, room, out) catch |err| deviceError(err);
+        if (slot.gpu) |gpu| return gpu.step(token, ask) catch |err| deviceError(err);
         const spec = if (slot.spec) |*s| s else return error.Unsupported;
-        const result = try spec.step(&slot.state, self.model, token, room);
-        @memcpy(out[0..result.accepted], result.drafts[0..result.accepted]);
-        return result.accepted;
+        return spec.step(&slot.state, self.model, token, ask);
     }
 
     fn markCreate(ptr: *anyopaque, gpa: Allocator, state: *engine.State) engine.Error!*engine.Mark {
@@ -346,7 +350,7 @@ pub const Nemo = struct {
         .finish = finish,
         .step = step,
         .step_batch = stepBatch,
-        .step_many = stepMany,
+        .step_drafts = stepDrafts,
         .mark_create = markCreate,
         .mark_destroy = markDestroy,
         .mark_save = markSave,

@@ -13,6 +13,7 @@ const std = @import("std");
 const tokenizer = @import("augur-tokenizer");
 const chat = @import("augur-chat");
 const deepseek = @import("deepseek.zig");
+const drafts = @import("drafts.zig");
 const gemv = @import("gemv.zig");
 const hybrid = @import("hybrid.zig");
 const nemo = @import("nemo.zig");
@@ -83,10 +84,9 @@ pub const Capabilities = struct {
     batch: bool,
     /// `advance` feeds a chunk of tokens in one pass, so a long prompt costs fewer passes.
     chunked: bool,
-    /// `stepMany` can settle several tokens in one pass, by drafting and checking them. Greedy
-    /// decoding only.
+    /// `stepDrafts` can settle several tokens in one pass, by drafting and checking them.
     speculate: bool,
-    /// `stepManyBatch` does the same for several states in one pass.
+    /// `stepDraftsBatch` does the same for several states in one pass.
     speculate_batch: bool = false,
 };
 
@@ -97,7 +97,7 @@ pub const Info = struct {
     context: u64,
     /// Most tokens `advance` takes at once and most states `stepBatch` takes, or zero.
     chunk_width: u32,
-    /// Most drafts `stepMany` takes in one pass, or zero.
+    /// Most drafts `stepDrafts` takes in one pass, or zero.
     max_drafts: u32 = 0,
     /// What the maker of the model recommends.
     sampling: sample.Config = .{},
@@ -120,14 +120,14 @@ pub const Engine = struct {
         finish: *const fn (ptr: *anyopaque, state: *State) Error!void,
         step: *const fn (ptr: *anyopaque, state: *State, token: u32) Error!void,
         step_batch: *const fn (ptr: *anyopaque, states: []const *State, tokens: []const u32) Error!void,
-        step_many: *const fn (ptr: *anyopaque, state: *State, token: u32, room: usize, out: []u32) Error!usize,
+        step_drafts: *const fn (ptr: *anyopaque, state: *State, token: u32, ask: *drafts.Ask) Error!void,
         mark_create: *const fn (ptr: *anyopaque, gpa: std.mem.Allocator, state: *State) Error!*Mark,
         mark_destroy: *const fn (ptr: *anyopaque, gpa: std.mem.Allocator, mark: *Mark) void,
         mark_save: *const fn (ptr: *anyopaque, mark: *Mark, state: *State) void,
         mark_restore: *const fn (ptr: *anyopaque, mark: *Mark, state: *State) void,
         copy: *const fn (ptr: *anyopaque, dst: *State, src: *const State) Error!void,
-        /// `step_many` for several states in one pass, null when the engine has none.
-        step_many_batch: ?*const fn (ptr: *anyopaque, states: []const *State, tokens: []const u32, rooms: []const usize, outs: []const []u32, accepted: []usize) Error!void = null,
+        /// `step_drafts` for several states in one pass, null when the engine has none.
+        step_drafts_batch: ?*const fn (ptr: *anyopaque, states: []const *State, tokens: []const u32, asks: []drafts.Ask) Error!void = null,
         /// A short line about the state for a log, such as how many drafts were accepted.
         report: ?*const fn (ptr: *anyopaque, state: *State, out: []u8) []const u8 = null,
     };
@@ -189,25 +189,30 @@ pub const Engine = struct {
         return self.vtable.step_batch(self.ptr, states, tokens);
     }
 
-    /// Feeds `token`, then drafts up to `room` more tokens and checks them in the same pass.
-    /// The drafts that the model agrees with go into `out` and are fed to the state, so the
-    /// logits follow the last of them. Returns how many there are, which may be zero. The
-    /// tokens are the ones that feeding one at a time and taking the best each time gives.
-    pub fn stepMany(self: Engine, state: *State, token: u32, room: usize, out: []u32) Error!usize {
+    /// Feeds `token`, then drafts up to `ask.room` more tokens and checks them in the same pass.
+    /// The drafts that the judge of `ask` also chooses are fed to the state, so the logits follow
+    /// the last of them. With the same logits the judge chooses the tokens that it chooses when
+    /// they are fed one at a time. The engine may take fewer drafts than there is room for.
+    pub fn stepDrafts(self: Engine, state: *State, token: u32, ask: *drafts.Ask) Error!void {
         if (!self.info.capabilities.speculate) return error.Unsupported;
-        std.debug.assert(room <= self.info.max_drafts and out.len >= room);
-        return self.vtable.step_many(self.ptr, state, token, room, out);
+        std.debug.assert(ask.room <= self.info.max_drafts and ask.out.len >= ask.room);
+        return self.vtable.step_drafts(self.ptr, state, token, ask);
     }
 
-    /// `stepMany` for each state in one pass. `rooms[i]` is the most drafts for state `i`, `outs[i]`
-    /// receives them and `accepted[i]` says how many there are. A pass has a limit on its tokens,
-    /// so the engine may take fewer drafts than the rooms say.
-    pub fn stepManyBatch(self: Engine, states: []const *State, tokens: []const u32, rooms: []const usize, outs: []const []u32, accepted: []usize) Error!void {
-        const f = self.vtable.step_many_batch orelse return error.Unsupported;
+    /// `stepDrafts` for each state in one pass. Each state has its own judge, and the judges of two
+    /// states may run at the same time.
+    pub fn stepDraftsBatch(self: Engine, states: []const *State, tokens: []const u32, asks: []drafts.Ask) Error!void {
+        const f = self.vtable.step_drafts_batch orelse return error.Unsupported;
         if (!self.info.capabilities.speculate_batch) return error.Unsupported;
-        std.debug.assert(states.len == tokens.len and states.len <= self.info.chunk_width);
-        std.debug.assert(rooms.len == states.len and outs.len == states.len and accepted.len == states.len);
-        return f(self.ptr, states, tokens, rooms, outs, accepted);
+        std.debug.assert(states.len == tokens.len and states.len == asks.len and states.len <= self.info.chunk_width);
+        return f(self.ptr, states, tokens, asks);
+    }
+
+    /// `stepDrafts` that takes the best token each time. Returns how many drafts are in `out`.
+    pub fn stepMany(self: Engine, state: *State, token: u32, room: usize, out: []u32) Error!usize {
+        var ask: drafts.Ask = .{ .room = room, .out = out };
+        try self.stepDrafts(state, token, &ask);
+        return ask.accepted;
     }
 
     pub fn markCreate(self: Engine, gpa: std.mem.Allocator, state: *State) Error!*Mark {

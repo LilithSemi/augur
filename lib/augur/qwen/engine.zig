@@ -15,6 +15,7 @@ const Config = @import("Config.zig").Config;
 const forward = @import("forward.zig");
 const loader = @import("loader.zig");
 const draft = @import("draft.zig");
+const drafts = @import("../drafts.zig");
 const attention = @import("attention.zig");
 
 const Allocator = std.mem.Allocator;
@@ -54,7 +55,7 @@ pub const Engine = struct {
         return .{ .exec = exec, .model = model, .config = config, .rows = rows, .limit = limit, .slots = slots };
     }
 
-    /// Makes the states carry a cache for the drafting layer and lets `stepMany` draft up to
+    /// Makes the states carry a cache for the drafting layer and lets `stepDrafts` draft up to
     /// `depth` tokens. Call it before the first state is made. `rows` needs scores for its rows.
     pub fn enableDrafts(self: *Engine, drafter: *draft.Drafter, depth: u32) !void {
         std.debug.assert(depth >= 1 and depth <= draft.max_depth);
@@ -218,19 +219,15 @@ pub const Engine = struct {
         }
     }
 
-    fn stepMany(ptr: *anyopaque, state: *api.State, token: u32, room: usize, out: []u32) api.Error!usize {
-        const states: [1]*api.State = .{state};
-        const outs: [1][]u32 = .{out};
-        var accepted: [1]usize = undefined;
-        try stepManyBatch(ptr, &states, &.{token}, &.{room}, &outs, &accepted);
-        return accepted[0];
+    fn stepDrafts(ptr: *anyopaque, state: *api.State, token: u32, ask: *drafts.Ask) api.Error!void {
+        return stepDraftsBatch(ptr, &.{state}, &.{token}, ask[0..1]);
     }
 
-    fn stepManyBatch(ptr: *anyopaque, states: []const *api.State, tokens: []const u32, rooms: []const usize, outs: []const []u32, accepted: []usize) api.Error!void {
+    fn stepDraftsBatch(ptr: *anyopaque, states: []const *api.State, tokens: []const u32, asks: []drafts.Ask) api.Error!void {
         const self = from(ptr);
         const drafter = self.drafter orelse return error.Unsupported;
         const n = states.len;
-        if (n == 0 or n > self.slots or tokens.len != n or rooms.len != n or outs.len != n or accepted.len != n) return error.Malformed;
+        if (n == 0 or n > self.slots or tokens.len != n or asks.len != n) return error.Malformed;
         var chats: [max_rows]draft.Drafter.Chat = undefined;
         for (states, 0..) |state, i| {
             const slot = slotOf(state);
@@ -242,12 +239,12 @@ pub const Engine = struct {
                 .spare = &slot.spare.?,
                 .draft = &slot.draft.?,
                 .token = tokens[i],
-                .room = @min(@min(rooms[i], self.depth), left),
-                .out = outs[i],
+                .room = @min(self.depth, left),
+                .ask = &asks[i],
             };
         }
         if (n > 1) self.shared_passes += 1;
-        try drafter.step(&self.exec, self.rows, chats[0..n], accepted);
+        try drafter.step(&self.exec, self.rows, chats[0..n]);
     }
 
     /// The counts of the chat, and the mean times of all passes when `out` has room for them.
@@ -330,13 +327,13 @@ pub const Engine = struct {
         .finish = finish,
         .step = step,
         .step_batch = stepBatch,
-        .step_many = stepMany,
+        .step_drafts = stepDrafts,
         .mark_create = markCreate,
         .mark_destroy = markDestroy,
         .mark_save = markSave,
         .mark_restore = markRestore,
         .copy = copy,
-        .step_many_batch = stepManyBatch,
+        .step_drafts_batch = stepDraftsBatch,
         .report = report,
     };
 };

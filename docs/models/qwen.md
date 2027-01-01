@@ -5,7 +5,7 @@ Pass the checkpoint directory as the model. It holds `config.json`,
 are. The model runs on the CPU or on [Tenstorrent cards](../targets/tenstorrent.md).
 
 ```sh
-augur -m DIR -p "Hello" --cluster --threads 16 --temp 0 --mtp --mtp-depth 4
+augur -m DIR -p "Hello" --cluster --threads 16 --mtp --mtp-depth 4
 augur serve -m DIR --compute tenstorrent --cards 0,1,2,3 --cluster \
   --kv-cache cpu=bf16 --mtp --mtp-depth 4
 ```
@@ -15,7 +15,7 @@ augur serve -m DIR --compute tenstorrent --cards 0,1,2,3 --cluster \
 | Option | Function |
 | ------ | -------- |
 | `--effort LEVEL` | `low`, `high`, `max` or `none`. `none` leaves the thinking out. |
-| `--mtp`, `--mtp-depth N` | Decode with the drafting head, with 1 to 4 drafts for each pass. It drafts only at temperature 0, and the answer keeps the same ids. A request with another temperature runs without drafts. |
+| `--mtp`, `--mtp-depth N` | Decode with the drafting head, with at most 1 to 4 drafts for each pass. It works at every temperature, in the chat, in the server and with `--requests`. See [Drafts](../models.md#drafts). |
 | `--slab N` | Prompt tokens that one pass reads, 32 to 256. The default is 256 on Tenstorrent cards and 32 without them. |
 | `--kv-cache cpu=FORMAT` | Format of the attention cache in host memory, `f32` or `bf16`. `bf16` takes half the memory. |
 | `--card-hyper on\|off` | Run the hyper connections on the cards while a prompt is read. |

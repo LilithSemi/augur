@@ -8,6 +8,7 @@ const nemo = @import("nemo.zig");
 const nemo_batch = @import("nemo_batch.zig");
 const nemo_mtp = @import("nemo_mtp.zig");
 const nemo_spec = @import("nemo_spec.zig");
+const drafts = @import("drafts.zig");
 const sample = @import("sample.zig");
 const base = @import("nemo_test.zig");
 const quant_test = @import("nemo_quant_test.zig");
@@ -358,9 +359,11 @@ fn speculativeIds(
     while (true) {
         try out.append(gpa, owed);
         if (out.items.len == count) break;
-        const step = try spec.step(&state, &tiny.model, owed, count - out.items.len - 1);
-        for (step.drafts[0..step.accepted]) |d| try out.append(gpa, d);
-        owed = step.next;
+        var made: [nemo_spec.max_depth]u32 = undefined;
+        var ask: drafts.Ask = .{ .room = count - out.items.len - 1, .out = &made };
+        try spec.step(&state, &tiny.model, owed, &ask);
+        try out.appendSlice(gpa, made[0..ask.accepted]);
+        owed = if (ask.next) |next| next.token else argmaxToken(state.logits);
     }
     stats.* = spec.stats;
     return out.toOwnedSlice(gpa);

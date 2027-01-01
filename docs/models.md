@@ -14,7 +14,23 @@ All four are mixture of experts models. They have many experts in each layer, an
 token uses only a few of them. Thus the checkpoint can be much larger than the memory of
 a card, and the memory of the host holds the rest.
 
-`--mtp` drafts only at temperature 0.
+## Drafts
+
+With `--mtp`, a small head proposes the next tokens, and one pass of the model checks all of
+them. This works at every temperature. The sampler of the request draws each token from the
+scores of the model, in order and with one random number for each token, as it does without
+drafts. A draft stays when the sampler draws the same token. Thus the answers have the same
+distribution as without drafts, and equal scores and an equal seed give an equal answer.
+
+The scores of a pass with one token and of a pass with several tokens can differ in the last
+bits, because the hardware rounds in another order. Then an answer can take another path after
+some tokens, also with the same seed. The number of drafts depends on running times, so two runs
+with drafts can differ in this way too. This is also true at temperature 0.
+
+Augur chooses the number of drafts for each pass, up to `--mtp-depth`. It compares the time of
+one more token in a pass, and of one more draft, with the chance that the draft is right. Both
+come from the last passes. At a high temperature drafts are wrong more often, so an answer takes
+fewer of them and gains less speed.
 
 ## Sampling defaults
 

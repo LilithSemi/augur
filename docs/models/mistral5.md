@@ -45,6 +45,14 @@ speed. The same card can take more than one part, which is useful for tests.
 A mixer and the MoE or dense layer after it stay on one card, and Augur rejects other cuts. With
 more than one part, block prefill is off and the routed experts stay in host memory.
 
+## Drafts
+
+`--mtp` decodes with the drafting head, and `--mtp-depth N` sets the most drafts for each pass,
+1 to 4. With `--nemo-resident` the depth is 1. It works at every temperature, see
+[Drafts](../models.md#drafts). On Tenstorrent cards the server needs `--slots 1`. With
+`--requests` and `--mtp`, Augur answers one request at a time. `--score-ids` does not go with
+`--mtp`.
+
 ## Experts on the card
 
 Mistral 5 Nano has 14,336 routed experts, about 48 GB. `--expert-load` says where they are:

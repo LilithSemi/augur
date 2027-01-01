@@ -17,7 +17,6 @@ pub fn problem(args: cli.Args) ?[]const u8 {
     if (args.nemo_resident) return "--nemo-resident belongs to Nemo";
     if (args.nemo_parts != null) return "--nemo-parts belongs to Nemo";
     if (args.dense_quant != .none) return "--dense-quant is not available for Qwen, the matrices stay bf16";
-    if (args.mtp and args.requests != null) return "--mtp needs greedy decoding, and --requests samples";
     if (args.mtp and args.mtp_depth > augur.qwen.draft.max_depth) return "--mtp-depth is too large";
     if (args.expert_load != .demand or args.expert_list != null) return "--expert-load and --expert-list belong to Nemo";
     if (args.expert_math != .exact) return "--expert-math belongs to Nemo";
@@ -292,7 +291,8 @@ fn oneshot(
     var sampler = try augur.sample.Sampler.init(gpa, sampling.over(api.info.sampling), api.info.vocab, prng.random());
     defer sampler.deinit(gpa);
     const settings: augur.Thinking.Options = if (args.max_thinking_tokens) |n| try thinkingOptions(model, n) else .{};
-    var thought = try settings.begin(ids, null);
+    var chooser: augur.Answer.Chooser = .{ .draw = .{ .sampler = &sampler }, .thought = try settings.begin(ids, null), .text = text };
+    var answer: augur.Answer = .{ .engine = api, .state = state, .chooser = &chooser, .budget = window - ids.len, .drafting = args.mtp };
 
     const terminal = std.Io.File.stdout().isTty(io) catch false;
     var buffer: [output.block_size]u8 = undefined;
@@ -307,75 +307,24 @@ fn oneshot(
 
     var piece: std.ArrayList(u8) = .empty;
     defer piece.deinit(gpa);
-    const config = sampling.over(api.info.sampling);
-    const drafting = args.mtp and config.temperature <= 0;
-    if (args.mtp and !drafting) complain(io, "note: --mtp drafts only at temperature 0, this run decodes without drafts\n", .{});
     const t_decode = clock(io, .awake);
-    var made: usize = 0;
-    if (drafting) made = try draftedLoop(gpa, text, api, state, budget, window, ids.len, &thought, &piece, out);
-    while (!drafting and made < budget) {
-        const logits = api.logits(state);
-        const token = thought.force(made) orelse sampler.pick(logits);
-        thought.observe(token);
-        if (text.isStop(token)) break;
-        made += 1;
+    while (try answer.next()) |token| {
+        if (answer.stopped) break;
         piece.clearRetainingCapacity();
         try text.decodeToken(token, false, &piece, gpa);
         try out.writeAll(piece.items);
-        if (made == budget or ids.len + made >= window) break;
-        try api.step(state, token);
     }
+    const made = answer.made - @intFromBool(answer.stopped);
     try out.writeByte('\n');
     const decode_ms = millis(t_decode, clock(io, .awake));
     const per_token = if (made > 1) decode_ms / @as(f64, @floatFromInt(made - 1)) else 0;
     try out.print("prompt tokens {d}, generated tokens {d}, prefill {d:.0} ms, decode {d:.1} ms per token, {d:.2} tokens per second\n", .{
         ids.len, made, prefill_ms, per_token, if (per_token > 0) 1000.0 / per_token else 0,
     });
-    if (drafting) if (augur.qwen.engine.Engine.draftOf(state)) |d| {
+    if (args.mtp) if (augur.qwen.engine.Engine.draftOf(state)) |d| {
         const per_pass: f64 = if (d.passes == 0) 0 else @as(f64, @floatFromInt(d.passes + d.accepted)) / @as(f64, @floatFromInt(d.passes));
         try out.print("mtp depth {d}, passes {d}, drafts {d}, accepted {d}, {d:.2} tokens per pass\n", .{ args.mtp_depth, d.passes, d.drafts, d.accepted, per_pass });
     };
-}
-
-/// Greedy decoding with the drafting layer. It gives the ids that one token at a time gives.
-/// Returns how many tokens it wrote.
-fn draftedLoop(
-    gpa: std.mem.Allocator,
-    text: augur.engine.Text,
-    api: augur.engine.Engine,
-    state: *augur.engine.State,
-    budget: usize,
-    window: usize,
-    prompt_len: usize,
-    thought: *augur.Thinking,
-    piece: *std.ArrayList(u8),
-    out: *std.Io.Writer,
-) !usize {
-    var made: usize = 0;
-    var drafts: [augur.qwen.draft.max_depth]u32 = undefined;
-    var token = thought.force(0) orelse augur.sample.argmaxWide(api.logits(state));
-    while (made < budget) {
-        thought.observe(token);
-        if (text.isStop(token)) break;
-        made += 1;
-        piece.clearRetainingCapacity();
-        try text.decodeToken(token, false, piece, gpa);
-        try out.writeAll(piece.items);
-        if (made == budget or prompt_len + made >= window) break;
-        const room = thought.room(@min(budget - made, api.info.max_drafts));
-        const accepted = try api.stepMany(state, token, room, &drafts);
-        for (drafts[0..accepted]) |draft| {
-            thought.observe(draft);
-            if (text.isStop(draft)) return made;
-            made += 1;
-            piece.clearRetainingCapacity();
-            try text.decodeToken(draft, false, piece, gpa);
-            try out.writeAll(piece.items);
-        }
-        if (made == budget or prompt_len + made >= window) break;
-        token = thought.force(made) orelse augur.sample.argmaxWide(api.logits(state));
-    }
-    return made;
 }
 
 /// Answers every line of a request file with one model load. A request that repeats the prompt
@@ -461,24 +410,29 @@ fn serveRequests(
         const budget = @min(request.max_tokens orelse args.tokens orelse 256, window - prompt.len);
         const limit = request.max_thinking_tokens orelse args.max_thinking_tokens;
         const settings: augur.Thinking.Options = if (limit != null) try thinkingOptions(model, args.max_thinking_tokens) else .{};
-        var thought = try settings.begin(prompt, request.max_thinking_tokens);
         var prng = std.Random.DefaultPrng.init(request.seed.?);
         const temperature = request.temperature orelse args.temp orelse 1.0;
         const min_p = request.min_p orelse args.min_p orelse 0;
-        while (ids.items.len < budget) {
-            const drawn = thought.draw(ids.items.len, api.logits(work), temperature, min_p, prng.random());
-            thought.observe(drawn.token);
-            try logprobs.append(gpa, drawn.logprob);
-            try ids.append(gpa, drawn.token);
-            if (text_api.isStop(drawn.token) or ids.items.len == budget) break;
-            try api.step(work, drawn.token);
-        }
-        try augur.nemo_ids.writeResponse(&sink.interface, request.id, ids.items, logprobs.items, null, thought.forced_index);
+        try ids.ensureTotalCapacity(gpa, budget);
+        try logprobs.ensureTotalCapacity(gpa, budget);
+        var chooser: augur.Answer.Chooser = .{
+            .draw = .{ .cut = .{ .temperature = temperature, .min_p = min_p, .random = prng.random() } },
+            .thought = try settings.begin(prompt, request.max_thinking_tokens),
+            .text = text_api,
+            .logprobs = &logprobs,
+        };
+        var answer: augur.Answer = .{ .engine = api, .state = work, .chooser = &chooser, .budget = budget, .drafting = args.mtp };
+        while (try answer.next()) |token| ids.appendAssumeCapacity(token);
+        try augur.nemo_ids.writeResponse(&sink.interface, request.id, ids.items, logprobs.items, null, chooser.thought.forced_index);
         try sink.interface.flush();
         const decode_ms = millis(t_decode, clock(io, .awake));
         complain(io, "request {d}: prefill {d:.0} ms, decode {d:.1} ms per token, {d} tokens\n", .{
             at, millis(t_row, t_decode), decode_ms / @as(f64, @floatFromInt(@max(ids.items.len, 1))), ids.items.len,
         });
+    }
+    if (args.mtp) {
+        var line: [512]u8 = undefined;
+        complain(io, "{s}\n", .{api.report(work, &line)});
     }
 }
 
@@ -487,13 +441,12 @@ test "the options that Qwen lacks are named" {
     try std.testing.expectEqual(null, problem(args));
     args = .{ .compute = "tenstorrent", .cards = "0,1,2,3", .slots = 32 };
     try std.testing.expectEqual(null, problem(args));
-    args = .{ .mtp = true, .mtp_depth = 4 };
+    args = .{ .mtp = true, .mtp_depth = 4, .temp = 0.6, .requests = "r.jsonl" };
     try std.testing.expectEqual(null, problem(args));
     const refused = [_]struct { args: cli.Args, text: []const u8 }{
         .{ .args = .{ .compute = "nvidia" }, .text = "--compute nvidia" },
         .{ .args = .{ .nemo_resident = true }, .text = "--nemo-resident" },
         .{ .args = .{ .dense_quant = .q8 }, .text = "--dense-quant" },
-        .{ .args = .{ .mtp = true, .requests = "r.jsonl" }, .text = "--mtp needs greedy" },
         .{ .args = .{ .expert_load = .ram }, .text = "--expert-load" },
         .{ .args = .{ .expert_list = "list.json" }, .text = "--expert-list" },
         .{ .args = .{ .expert_math = .integer }, .text = "--expert-math" },

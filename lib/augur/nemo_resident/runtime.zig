@@ -11,6 +11,8 @@ const Pick = @import("../expert_list.zig").Pick;
 const X = g.X;
 const moe = @import("../latent_moe.zig");
 const loader = @import("../nemo_loader.zig");
+const drafts = @import("../drafts.zig");
+const now = @import("../profile.zig").now;
 const Context = @import("../Context.zig").Context;
 const Engine = struct {
     pattern: []const @import("../NemoConfig.zig").Sublayer,
@@ -507,6 +509,10 @@ pub const Slot = struct {
     passes: usize = 0,
     drafts: usize = 0,
     accepted: usize = 0,
+    /// Lets the running times and the last drafts say if a pass takes a draft.
+    adaptive: bool = false,
+    costs: drafts.Costs = .{},
+    trust: drafts.Trust = .{},
     invalid: bool = false,
     history: [capacity]u32 = undefined,
     epoch: u64 = 0,
@@ -717,6 +723,7 @@ pub const Slot = struct {
         s.replay = false;
         s.pos = 0;
         s.invalid = false;
+        s.trust = .{};
     }
     fn publish(s: *Slot, row: usize) !void {
         const p = s.engine.last();
@@ -757,36 +764,50 @@ pub const Slot = struct {
             rest = rest[n..];
         }
     }
-    pub fn step(s: *Slot, token: u32, room: usize, out: []u32) !usize {
+    pub fn step(s: *Slot, token: u32, ask: *drafts.Ask) !void {
         if (s.invalid or token >= vocab or s.pos >= s.limit) return error.Malformed;
         const e = &s.engine;
-        if (s.pos == 0 or e.mtp == null or room == 0 or s.limit - s.pos == 1) {
+        ask.accepted = 0;
+        ask.next = null;
+        const prices = if (s.adaptive) s.costs.prices() else null;
+        const t0 = now();
+        s.trust.begin(token);
+        if (s.pos == 0 or e.mtp == null or s.limit - s.pos == 1 or !s.trust.more(prices, @min(ask.room, 1))) {
             try s.prefill(&.{token});
-            return 0;
+            if (e.mtp != null) s.costs.observe(.{ .rows = 1, .drafts = 0, .tokens = 1, .draft_ns = 0, .pass_ns = now() - t0 });
+            return;
         }
-        if (out.len == 0) return error.Malformed;
         errdefer s.invalid = true;
         try s.materialize();
         const proposed = try e.draft(token, &e.hidden[0], false);
-        const ids = try e.forward(&.{ token, proposed }, true, true);
-        const take = @as(usize, @intFromBool(ids[0] == proposed));
+        // The card gives no certainty for its draft. It is made already, so the pass checks it.
+        _ = s.trust.take(null, proposed, unknown);
+        const t1 = now();
+        _ = try e.forward(&.{ token, proposed }, true, true);
+        ask.out[0] = proposed;
+        // The next draft reuses the head workspace, so the scores come first.
+        try s.publish(0);
+        ask.settle(1, &.{s.scores});
+        const take = ask.accepted;
         try e.keep(1 + take);
-        // Repair reuses the head workspace.
-        try s.publish(take);
         if (take != 0) {
+            try s.publish(1);
             _ = try e.draft(proposed, &e.hidden[0], true);
             e.hidden[0] = e.hidden[1];
-            out[0] = proposed;
         }
+        s.trust.finish(take);
+        s.costs.observe(.{ .rows = 2, .drafts = 1, .tokens = 1 + take, .draft_ns = t1 - t0, .pass_ns = now() - t1 });
         s.history[s.pos] = token;
         if (take != 0) s.history[s.pos + 1] = proposed;
         s.pos += 1 + take;
         s.passes += 1;
         s.drafts += 1;
         s.accepted += take;
-        return take;
     }
 };
+
+/// Stands in for the certainty of a draft when the head gives none.
+const unknown = 0.6;
 
 pub const Mark = struct {
     owner: *Slot,

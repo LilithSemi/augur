@@ -389,7 +389,7 @@ test "the engine with the states on the cards gives the text of the host, with d
             var outs: [2][4]u32 = undefined;
             var accepted: [2]usize = undefined;
             const next = [_]u32{ greedy(e, a), greedy(e, b) };
-            try e.stepManyBatch(&.{ a, b }, &next, &.{ 3, 3 }, &.{ &outs[0], &outs[1] }, &accepted);
+            try @import("draft_test.zig").manyBatch(e, &.{ a, b }, &next, &.{ 3, 3 }, &.{ &outs[0], &outs[1] }, &accepted);
             for (next, outs, accepted) |id, row, n| {
                 try out.append(gpa, id);
                 try out.appendSlice(gpa, row[0..n]);

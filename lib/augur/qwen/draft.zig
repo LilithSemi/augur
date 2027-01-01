@@ -18,50 +18,15 @@ const attention = @import("attention.zig");
 const experts = @import("experts.zig");
 const kernel = @import("kernel.zig");
 const ngram = @import("ngram.zig");
-const vector = @import("../vector.zig");
 const profile = @import("../profile.zig");
+const shared = @import("../drafts.zig");
 
 pub const Error = forward.Error;
 
 pub const max_rows = forward.max_rows;
 
 /// The most drafts that one chat takes in one pass.
-pub const max_depth = 8;
-
-/// `Drafter.row_cost` with four cards: a pass with four drafts takes about twice the time of one
-/// without.
-pub const card_row_cost: f32 = 0.22;
-
-/// The softmax of the best score.
-fn certainty(exec: *const Context, scores: []const f32, best: f32) f32 {
-    const piece = 16384;
-    const Sum = struct {
-        scores: []const f32,
-        best: f32,
-        parts: [64]f32 = @splat(0),
-
-        fn range(ctx: *anyopaque, first: usize, last: usize, _: usize) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            for (first..last) |p| {
-                const part = self.scores[p * piece .. @min((p + 1) * piece, self.scores.len)];
-                const top: kernel.Vec = @splat(self.best);
-                var sum: kernel.Vec = @splat(0);
-                var i: usize = 0;
-                while (i + kernel.lanes <= part.len) : (i += kernel.lanes) sum += vector.exp(@as(kernel.Vec, part[i..][0..kernel.lanes].*) - top);
-                var total = @reduce(.Add, sum);
-                while (i < part.len) : (i += 1) total += @exp(part[i] - self.best);
-                self.parts[p] = total;
-            }
-        }
-    };
-    var work: Sum = .{ .scores = scores, .best = best };
-    const count = std.math.divCeil(usize, scores.len, piece) catch unreachable;
-    std.debug.assert(count <= work.parts.len);
-    exec.run(count, count, &work, Sum.range);
-    var total: f32 = 0;
-    for (work.parts[0..count]) |p| total += p;
-    return 1 / total;
-}
+pub const max_depth = shared.max_depth;
 
 /// What one chat keeps for the drafting layer.
 pub const State = struct {
@@ -73,9 +38,7 @@ pub const State = struct {
     passes: u64 = 0,
     drafts: u64 = 0,
     accepted: u64 = 0,
-    /// The mean of the tokens that a pass settled for each unit of its cost, newer passes count more.
-    /// A pass without drafts costs one unit.
-    rate: f32 = 1,
+    trust: shared.Trust = .{},
 
     pub fn alloc(gpa: std.mem.Allocator, config: Config, max_ctx: usize) Error!State {
         var attn: attention.State = try .alloc(gpa, .fromConfig(config), max_ctx, .f32);
@@ -92,7 +55,7 @@ pub const State = struct {
 
     pub fn reset(self: *State) void {
         self.attn.reset();
-        self.rate = 1;
+        self.trust = .{};
         self.pending = false;
     }
 
@@ -101,7 +64,7 @@ pub const State = struct {
         self.attn.copyFrom(&other.attn);
         @memcpy(self.root, other.root);
         self.pending = other.pending;
-        self.rate = other.rate;
+        self.trust = other.trust;
     }
 };
 
@@ -116,9 +79,10 @@ pub const Drafter = struct {
     eps: f32,
     /// When set, calls with few rows read the hyper connections of the layer from it.
     host_hyper: ?*const forward.HostHyper = null,
-    /// What a draft and its row add to the cost of a pass without drafts. A chat stops to draft when
-    /// the layer is too unsure for that cost. With zero it takes all drafts that it has room for.
-    row_cost: f32 = 0,
+    /// Lets the times of the passes and the last drafts of a chat say how many drafts it takes.
+    /// Otherwise it takes all drafts that it has room for.
+    adaptive: bool = false,
+    costs: shared.Costs = .{},
     /// Nanoseconds of all passes: the drafts, the main pass, the rest, and the time between passes
     /// while a chat runs.
     spent: [4]u64 = @splat(0),
@@ -321,34 +285,48 @@ pub const Drafter = struct {
         draft: *State,
         /// The token that the chat takes next.
         token: u32,
-        /// The most drafts to try. The pass may use fewer.
+        /// A limit beside that of `ask`. The pass may use fewer drafts.
         room: usize,
-        /// Receives the drafts that the model agrees with.
-        out: []u32,
+        ask: *shared.Ask,
     };
 
-    /// Feeds the token of each chat, drafts up to `room` tokens after it and checks them in the
-    /// same main pass. `accepted[i]` is how many drafts of chat `i` are in `out` and in its state.
-    /// The scores of the state follow the last of them. One pass has at most `max_rows` rows, so
-    /// chats get fewer drafts as there are more of them.
-    pub fn step(self: *Drafter, exec: *const Context, batch: *forward.Batch, chats: []const Chat, accepted: []usize) Error!void {
+    /// Lets the judge of each chat check the drafts of that chat.
+    const Settle = struct {
+        chats: []const Chat,
+        base: []const usize,
+        scores: []const []f32,
+
+        fn range(ctx: *anyopaque, first: usize, last: usize, _: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            for (self.chats[first..last], self.base[first..last]) |c, base| {
+                c.ask.settle(c.draft.trust.count, self.scores[base..]);
+            }
+        }
+    };
+
+    /// Feeds the token of each chat, drafts tokens after it and checks them in the same main pass.
+    /// The scores of each state follow the last draft that its judge accepted. One pass has at most
+    /// `max_rows` rows, so chats get fewer drafts as there are more of them.
+    pub fn step(self: *Drafter, exec: *const Context, batch: *forward.Batch, chats: []const Chat) Error!void {
         const n = chats.len;
-        if (n == 0 or n > batch.block or n > self.width or accepted.len != n) return error.Malformed;
+        if (n == 0 or n > batch.block or n > self.width) return error.Malformed;
         const cap = @min(batch.block / n - 1, max_depth);
         const began = profile.now();
         // A longer gap is the time between two answers.
         if (self.ended != 0 and began - self.ended < 100 * std.time.ns_per_ms) self.spent[3] += began - self.ended;
         var room: [max_rows]usize = undefined;
         var before: [max_rows]usize = undefined;
+        const prices = if (self.adaptive) self.costs.prices() else null;
         for (chats, 0..) |c, i| {
-            room[i] = if (c.draft.pending) @min(@min(c.room, cap), c.out.len) else 0;
+            room[i] = if (c.draft.pending) @min(c.room, c.ask.room, cap) else 0;
             before[i] = c.draft.attn.len;
+            c.draft.trust.begin(c.token);
         }
 
         var active: [max_rows]usize = undefined;
         var previous: [max_rows]usize = undefined;
         var count: usize = 0;
-        for (0..n) |i| if (room[i] > 0) {
+        for (0..n) |i| if (chats[i].draft.trust.more(prices, room[i])) {
             active[count] = i;
             count += 1;
         };
@@ -363,8 +341,7 @@ pub const Drafter = struct {
             p.kick();
         }
         var depth: usize = 0;
-        // How sure the layer is that all drafts of a chat so far are right.
-        var sure: [max_rows]f32 = @splat(1);
+        var made: usize = 0;
         while (count > 0) : (depth += 1) {
             var list: [max_rows]Row = undefined;
             for (active[0..count], 0..) |i, k| {
@@ -372,24 +349,22 @@ pub const Drafter = struct {
                 list[k] = .{
                     .state = &c.draft.attn,
                     .root = if (depth == 0) c.draft.root else self.res[previous[k]],
-                    .token = if (depth == 0) c.token else c.out[depth - 1],
+                    .token = if (depth == 0) c.token else c.ask.out[depth - 1],
                 };
             }
             try self.run(exec, batch, list[0..count], true);
+            made += count;
             var next: usize = 0;
             for (active[0..count], 0..) |i, k| {
                 const scores = batch.scores.?[k];
-                chats[i].out[depth] = sample.argmaxWide(scores);
+                const trust = &chats[i].draft.trust;
+                const out = chats[i].ask.out;
+                out[depth] = sample.argmaxWide(scores);
                 if (depth == 0) chats[i].draft.pending = false;
-                if (self.row_cost > 0) {
-                    sure[i] *= certainty(exec, scores, scores[chats[i].out[depth]]);
-                    if (sure[i] < self.row_cost * chats[i].draft.rate) {
-                        room[i] = depth;
-                        continue;
-                    }
-                }
-                if (batch.prefetch) |p| if (room[i] > depth) p.request(&seen[i], chats[i].out[depth..][0..1]);
-                if (room[i] > depth + 1) {
+                const certain = if (self.adaptive) shared.certainty(exec, scores, scores[out[depth]]) else 1;
+                if (!trust.take(prices, out[depth], certain)) continue;
+                if (batch.prefetch) |p| p.request(&seen[i], out[depth..][0..1]);
+                if (trust.more(prices, room[i])) {
                     active[next] = i;
                     previous[next] = k;
                     next += 1;
@@ -409,12 +384,13 @@ pub const Drafter = struct {
         for (chats, 0..) |c, i| {
             base[i] = rows_count;
             tokens[rows_count] = c.token;
-            for (c.out[0..room[i]], tokens[rows_count + 1 ..][0..room[i]]) |draft, *to| to.* = draft;
-            for (0..room[i] + 1) |j| {
+            const drafts = c.draft.trust.count;
+            @memcpy(tokens[rows_count + 1 ..][0..drafts], c.ask.out[0..drafts]);
+            for (0..drafts + 1) |j| {
                 states[rows_count + j] = c.state;
                 spares[rows_count + j] = c.spare;
             }
-            rows_count += room[i] + 1;
+            rows_count += drafts + 1;
         }
         @memset(wanted[0..rows_count], true);
         const parts_before = batch.spent;
@@ -423,25 +399,27 @@ pub const Drafter = struct {
         const passed = profile.now();
         for (&self.parts, batch.spent, parts_before) |*to, now, then| to.* += now - then;
         self.spent[1] += passed - drafted;
+        const scores = batch.scores.?;
+        var settling: Settle = .{ .chats = chats, .base = base[0..n], .scores = scores };
+        exec.run(n, n, &settling, Settle.range);
         var kept: [max_rows]Absorb = undefined;
+        var settled: usize = 0;
         for (chats, 0..) |c, i| {
-            const scores = batch.scores.?;
-            var a: usize = 0;
-            while (a < room[i] and sample.argmaxWide(scores[base[i] + a]) == c.out[a]) a += 1;
-            accepted[i] = a;
+            const a = c.ask.accepted;
+            settled += a + 1;
             @memcpy(c.state.logits, scores[base[i] + a]);
             if (rows_count > n) forward.keep(c.state, c.spare, a + 1);
             c.draft.passes += 1;
-            c.draft.drafts += room[i];
+            c.draft.drafts += c.draft.trust.count;
             c.draft.accepted += a;
-            const gain = @as(f32, @floatFromInt(a + 1)) / (1 + self.row_cost * @as(f32, @floatFromInt(room[i])));
-            c.draft.rate += (gain - c.draft.rate) / 8;
             // The guesses went into the cache with roots of the layer. The first one is right.
-            if (room[i] > 0) c.draft.attn.truncate(before[i] + 1);
+            if (c.draft.trust.made > 0) c.draft.attn.truncate(before[i] + 1);
+            c.draft.trust.finish(a);
             kept[i] = .{ .draft = c.draft, .roots = batch.residual[base[i]..], .tokens = tokens[base[i]..], .count = a + 1 };
         }
         try self.absorb(exec, batch, kept[0..n]);
         self.ended = profile.now();
         self.spent[2] += self.ended - passed;
+        self.costs.observe(.{ .rows = rows_count, .drafts = made, .tokens = settled, .draft_ns = drafted - began, .pass_ns = self.ended - drafted });
     }
 };

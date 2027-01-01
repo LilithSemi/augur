@@ -459,7 +459,7 @@ fn decodeDrafts(
     defer if (draft_hyper) |*h| h.free();
     if (draft_hyper) |*h| {
         drafter.host_hyper = h;
-        drafter.row_cost = qwen.draft.card_row_cost;
+        drafter.adaptive = true;
     }
     var engine: qwen.engine.Engine = .init(exec.*, model, config, batch, @intCast(window), 1);
     try engine.enableDrafts(&drafter, @intCast(drafts));
