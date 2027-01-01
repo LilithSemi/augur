@@ -413,3 +413,98 @@ test "gdp: decay gate check rejects a missing bias and a missing exp" {
     for (&logs) |*v| v.* = @exp(v.*);
     try std.testing.expectError(error.TestExpectedApproxEqual, expectDecay(&decayOutputs(&logs, &dt_bias)));
 }
+
+/// Random weights of a small mixer. The rows of its matrices are whole vectors, and the value heads have
+/// more rows than the block form takes together.
+const Made = struct {
+    arena: std.heap.ArenaAllocator,
+    w: gdp.Weights,
+
+    const shape: gdp.Shape = .{ .dim = 24, .heads = 3, .qk_dim = 32, .v_dim = 21, .householder = 3, .conv_kernel = 4, .norm_eps = 1e-5 };
+
+    fn init(gpa: std.mem.Allocator, r: std.Random) !Made {
+        var self: Made = .{ .arena = .init(gpa), .w = undefined };
+        errdefer self.arena.deinit();
+        const a = self.arena.allocator();
+        const s = shape;
+        const k = s.heads * s.qk_dim;
+        const v = s.heads * s.v_dim;
+        self.w = .{
+            .attention_norm = &.{},
+            .wq = try matrix(a, r, k, s.dim),
+            .wk = try matrix(a, r, k * s.householder, s.dim),
+            .wv = try matrix(a, r, v * s.householder, s.dim),
+            .wo = try matrix(a, r, s.dim, v),
+            .wo_gate = try matrix(a, r, v, s.dim),
+            .w_beta = try matrix(a, r, s.heads * s.householder, s.dim),
+            .w_decay = try matrix(a, r, s.heads, s.dim),
+            .a_log = try values(a, r, s.heads),
+            .dt_bias = try values(a, r, s.heads),
+            .q_conv = try values(a, r, k * s.conv_kernel),
+            .k_conv = try values(a, r, k * s.householder * s.conv_kernel),
+            .v_conv = try values(a, r, v * s.householder * s.conv_kernel),
+            .o_norm = try values(a, r, v),
+            .connection = std.mem.zeroes(nemo_loader.Connection),
+        };
+        return self;
+    }
+
+    fn values(a: std.mem.Allocator, r: std.Random, n: usize) ![]f32 {
+        const out = try a.alloc(f32, n);
+        for (out) |*v| v.* = r.floatNorm(f32) * 0.3;
+        return out;
+    }
+
+    fn matrix(a: std.mem.Allocator, r: std.Random, rows: u64, cols: u64) !Tensor {
+        return .{ .name = "made up", .dims = try a.dupe(u64, &.{ rows, cols }), .quant = .f32, .data = std.mem.sliceAsBytes(try values(a, r, rows * cols)) };
+    }
+};
+
+test "gdp: long runs of rows leave the bits that single tokens leave" {
+    const gpa = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(17);
+    var made: Made = try .init(gpa, prng.random());
+    defer made.arena.deinit();
+    const a = made.arena.allocator();
+    const sh = Made.shape;
+    const pool = try pool_mod.Pool.init(gpa, 3);
+    defer pool.deinit(gpa);
+    const pooled: Context = .{ .pool = pool, .ways = pool.slots() };
+
+    // Each pass has runs of these lengths for the chats in turn, and the states go on from pass to pass.
+    const passes = [_][]const usize{ &.{8}, &.{ 9, 1, 30 }, &.{ 2, 33 }, &.{256}, &.{ 100, 64, 92 }, &.{ 1, 1, 1 }, &.{17} };
+    for ([_]*const Context{ &.{}, &pooled }) |exec| {
+        var batch = try gdp.Batch.alloc(gpa, exec, sh, gdp.max_block);
+        defer batch.free(gpa);
+        var want: [3]gdp.State = undefined;
+        var got: [3]gdp.State = undefined;
+        for (&want, &got) |*x, *y| {
+            x.* = try gdp.State.alloc(a, exec, sh);
+            y.* = try gdp.State.alloc(a, exec, sh);
+        }
+        const single = try a.alloc(f32, sh.dim);
+        for (passes) |lengths| {
+            var states: [gdp.max_block]*gdp.State = undefined;
+            var xs: [gdp.max_block][]const f32 = undefined;
+            var outs: [gdp.max_block][]f32 = undefined;
+            var n: usize = 0;
+            for (lengths, 0..) |length, c| for (0..length) |_| {
+                states[n] = &got[c];
+                xs[n] = try Made.values(a, prng.random(), sh.dim);
+                outs[n] = try a.alloc(f32, sh.dim);
+                n += 1;
+            };
+            try gdp.stepRows(exec, states[0..n], &batch, made.w, xs[0..n], outs[0..n]);
+            n = 0;
+            for (lengths, 0..) |length, c| for (0..length) |_| {
+                try gdp.step(exec, &want[c], made.w, xs[n], single);
+                try std.testing.expectEqualSlices(f32, single, outs[n]);
+                n += 1;
+            };
+            for (want, got) |x, y| {
+                try std.testing.expectEqualSlices(f32, x.s, y.s);
+                try std.testing.expectEqualSlices(f32, x.conv, y.conv);
+            }
+        }
+    }
+}

@@ -28,6 +28,9 @@ pub const SlabExpertStats = engine.SlabExpertStats;
 /// The rows of a slab of hyper connections that one card takes.
 pub const hyper_card_rows = 64;
 
+/// The most rows in one pass of a model that reads a text.
+pub const block_rows = 256;
+
 /// The cards that make a whole delta net. Each has a quarter of the heads.
 pub const delta_cards = 4;
 

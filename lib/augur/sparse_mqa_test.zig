@@ -720,10 +720,10 @@ fn expectRowsEqualSingles(exec: *const Context, case: RowsCase, use_batch: bool)
         g.free(gpa);
     };
 
-    var states: [32]*sparse.State = undefined;
-    var xs: [32][]const f32 = undefined;
-    var outs: [32][]f32 = undefined;
-    var wants: [32][]f32 = undefined;
+    var states: [sparse.max_block]*sparse.State = undefined;
+    var xs: [sparse.max_block][]const f32 = undefined;
+    var outs: [sparse.max_block][]f32 = undefined;
+    var wants: [sparse.max_block][]f32 = undefined;
     var row: usize = 0;
     for (case.rows, 0..) |count, c| {
         const base = c * 5;
@@ -744,7 +744,7 @@ fn expectRowsEqualSingles(exec: *const Context, case: RowsCase, use_batch: bool)
         }
     }
 
-    var batch = try sparse.Batch.alloc(gpa, d, 32);
+    var batch = try sparse.Batch.alloc(gpa, d, @max(row, 32));
     defer batch.free(gpa);
     const widest = @max(d.dim, d.heads * d.head_dim, d.index_heads * d.index_dim);
     const scratch = try gemv.BatchScratch.alloc(gpa, exec, 32, widest);
@@ -806,6 +806,22 @@ test "sparse mqa rows of several chats equal single tokens" {
             try expectRowsEqualSingles(&.{}, .{ .dims = wide_dims, .before = before, .rows = rows }, false);
         }
     }
+}
+
+test "sparse mqa blocks of many rows equal single tokens" {
+    const p = try pool.Pool.init(gpa, 5);
+    defer p.deinit(gpa);
+    const exec: Context = .{ .pool = p, .ways = p.slots() };
+    // One chat and several, from an empty cache, across the largest choice and far above it. A group of
+    // rows ends inside a tile of positions.
+    for ([_][]const usize{ &.{33}, &.{100}, &.{256}, &.{ 40, 3, 30 }, &.{ 1, 64 } }) |rows| {
+        for ([_]usize{ 0, 13, 230, 500 }) |before| {
+            try expectRowsEqualSingles(&exec, .{ .dims = wide_dims, .before = before, .rows = rows }, false);
+        }
+    }
+    var three = wide_dims;
+    three.index_heads = 3;
+    try expectRowsEqualSingles(&.{}, .{ .dims = three, .before = 250, .rows = &.{70} }, false);
 }
 
 test "sparse mqa a full cache refuses rows and keeps its length" {

@@ -30,6 +30,49 @@ pub fn silu(x: Vec) Vec {
     return x * (one / (one + exp(-x)));
 }
 
+/// The largest relative error is about 3e-7.
+pub fn tanh(x: Vec) Vec {
+    const one: Vec = @splat(1);
+    const z = x * x;
+    var p: Vec = @splat(-5.70498872745e-3);
+    inline for (.{ 2.06390887954e-2, -5.37397155531e-2, 1.33314422036e-1, -3.33332819422e-1 }) |k| p = @mulAdd(Vec, p, z, @splat(k));
+    // Near zero the form with `exp` loses digits.
+    const near = @mulAdd(Vec, x * z, p, x);
+    const size = @abs(x);
+    const far = one - (one + one) / (exp(size + size) + one);
+    return @select(f32, size < @as(Vec, @splat(0.625)), near, @select(f32, x < @as(Vec, @splat(0)), -far, far));
+}
+
+/// The sum of the squares, added in several lanes.
+pub fn sumSquares(x: []const f32) f32 {
+    var sums: [4]Vec = @splat(@splat(0));
+    var i: usize = 0;
+    while (i + 4 * lanes <= x.len) : (i += 4 * lanes) {
+        inline for (&sums, 0..) |*sum, k| {
+            const v: Vec = x[i + k * lanes ..][0..lanes].*;
+            sum.* = @mulAdd(Vec, v, v, sum.*);
+        }
+    }
+    var total = @reduce(.Add, (sums[0] + sums[1]) + (sums[2] + sums[3]));
+    while (i < x.len) : (i += 1) total += x[i] * x[i];
+    return total;
+}
+
+test "vector tanh and the sum of squares stay close to the scalar functions" {
+    var i: usize = 0;
+    while (i < 100_000) : (i += 1) {
+        const v = -12.0 + @as(f32, @floatFromInt(i)) * 0.00024;
+        const want = std.math.tanh(@as(f64, v));
+        try std.testing.expectApproxEqAbs(want, @as(f64, tanh(@splat(v))[lanes - 1]), @abs(want) * 4e-7);
+    }
+    for ([_]f32{ 0, -0.0, 1e-20, 200, -200, std.math.inf(f32) }) |v| try std.testing.expectEqual(std.math.tanh(v), tanh(@splat(v))[0]);
+    var values: [4 * lanes + 7]f32 = undefined;
+    for (&values, 0..) |*v, k| v.* = @floatFromInt(k);
+    var want: f32 = 0;
+    for (values) |v| want += v * v;
+    try std.testing.expectEqual(want, sumSquares(&values));
+}
+
 test "vector exp and silu stay close to the scalar functions" {
     var i: usize = 0;
     while (i < 100_000) : (i += 1) {

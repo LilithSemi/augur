@@ -150,22 +150,48 @@ pub const Head = struct {
     pub fn rememberRows(self: *Head, model: *const loader.NemoModel, batch: *nemo_batch.Batch, tokens: []const u32, hiddens: []const []const f32) Error!void {
         const n = tokens.len;
         if (n == 0) return;
-        if (hiddens.len != n or n > batch.width or n > nemo_batch.max_chats) return error.Malformed;
+        if (hiddens.len != n or n > batch.width) return error.Malformed;
         const w = self.weights;
         const dim = self.dim;
-        var cats: [nemo_batch.max_chats][]const f32 = undefined;
-        var xs: [nemo_batch.max_chats][]f32 = undefined;
-        for (tokens, hiddens, 0..) |token, hidden, t| {
-            xs[t] = batch.mixed[t];
-            cats[t] = batch.resid[t][0 .. 2 * dim];
-            try nemo.embedRow(xs[t], model, token);
-            ops.rmsNorm(batch.resid[t][0..dim], xs[t], w.norm_e, self.eps);
-            ops.rmsNorm(batch.resid[t][dim .. 2 * dim], hidden, w.norm_h, self.eps);
-        }
-        try gemv.projectBatchMany(&self.exec, &.{.{ .outs = xs[0..n], .tensor = w.linear, .xs = cats[0..n] }}, batch.scratch);
-        for (batch.normed[0..n], xs[0..n]) |normed, x| ops.rmsNorm(normed, x, w.sparse.attention_norm, self.eps);
+        var cats: [nemo_batch.max_block][]const f32 = undefined;
+        for (cats[0..n], batch.resid[0..n]) |*cat, row| cat.* = row[0 .. 2 * dim];
+        var work: Inputs = .{ .head = self, .model = model, .batch = batch, .tokens = tokens, .hiddens = hiddens };
+        self.exec.run(n, n, &work, Inputs.before);
+        if (work.failed.load(.acquire)) return error.Malformed;
+        try gemv.projectBlocks(&self.exec, &.{.{ .outs = batch.mixed[0..n], .tensor = w.linear, .xs = cats[0..n] }}, batch.scratch);
+        self.exec.run(n, n, &work, Inputs.after);
         try sparse_mqa.appendBatch(&self.exec, &self.sparse, &batch.sparse, batch.scratch, &w.sparse, batch.normed_in[0..n], self.sparse.len());
     }
+
+    /// The parts of `rememberRows` that each row does alone.
+    const Inputs = struct {
+        head: *const Head,
+        model: *const loader.NemoModel,
+        batch: *nemo_batch.Batch,
+        tokens: []const u32,
+        hiddens: []const []const f32,
+        failed: std.atomic.Value(bool) = .init(false),
+
+        fn before(ctx: *anyopaque, first: usize, last: usize, _: usize) void {
+            const self: *Inputs = @ptrCast(@alignCast(ctx));
+            const head = self.head;
+            const dim = head.dim;
+            for (first..last) |t| {
+                const x = self.batch.mixed[t];
+                const cat = self.batch.resid[t];
+                nemo.embedRow(x, self.model, self.tokens[t]) catch return self.failed.store(true, .release);
+                ops.rmsNorm(cat[0..dim], x, head.weights.norm_e, head.eps);
+                ops.rmsNorm(cat[dim .. 2 * dim], self.hiddens[t], head.weights.norm_h, head.eps);
+            }
+        }
+
+        fn after(ctx: *anyopaque, first: usize, last: usize, _: usize) void {
+            const self: *Inputs = @ptrCast(@alignCast(ctx));
+            for (self.batch.normed[first..last], self.batch.mixed[first..last]) |normed, x| {
+                ops.rmsNorm(normed, x, self.head.weights.sparse.attention_norm, self.head.eps);
+            }
+        }
+    };
 
     /// Runs the block for the next position, stores its cache entry, and returns the logits of
     /// the token after `token`. The slice stays valid until the next call. `post` holds the

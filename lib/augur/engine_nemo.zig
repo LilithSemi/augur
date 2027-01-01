@@ -208,7 +208,6 @@ pub const Nemo = struct {
         if (self.rows) |rows| {
             if (ids.len == 0) return error.Malformed;
             const spec = if (slot.spec) |*s| s else return nemo_batch.prefill(rows, &slot.state, self.model, ids);
-            if (slot.state.pos > 0) try spec.head.remember(self.model, ids[0], spec.hidden);
             _ = try spec.prefillRows(&slot.state, self.model, ids);
             return;
         }

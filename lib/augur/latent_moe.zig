@@ -13,6 +13,10 @@ const pool = @import("pool.zig");
 const loader = @import("nemo_loader.zig");
 const mxfp4_int = @import("mxfp4_int.zig");
 const near_experts = @import("near_experts.zig");
+const packed_rows = @import("rows.zig");
+const profile = @import("profile.zig");
+const wide_residual = @import("wide_residual.zig");
+const Groups = @import("expert_groups.zig").Groups;
 const NemoConfig = @import("NemoConfig.zig").NemoConfig;
 
 pub const Error = loader.Error;
@@ -126,6 +130,8 @@ pub const State = struct {
     /// Kernels of the integer expert math, or null for the exact math.
     integer: ?*const mxfp4_int.Kernels = null,
     integer_scratch: IntegerScratch = .{},
+    /// The chosen experts of a token that the cards run.
+    groups: Groups,
 
     pub fn alloc(gpa: std.mem.Allocator, exec: *const Context, shape: Shape) error{OutOfMemory}!State {
         std.debug.assert(shape.top_k <= shape.experts);
@@ -156,9 +162,11 @@ pub const State = struct {
         errdefer gpa.free(shared);
         const scratch = try gpa.alloc(f32, gemv.scratchLen(exec, widest));
         errdefer gpa.free(scratch);
+        const groups: Groups = try .alloc(gpa, shape.experts, shape.top_k, 1);
 
         return .{
             .shape = shape,
+            .groups = groups,
             .shortcut = shortcut,
             .logits = logits,
             .choices = choices,
@@ -184,6 +192,7 @@ pub const State = struct {
     pub fn free(self: State, gpa: std.mem.Allocator) void {
         var scratch_copy = self.integer_scratch;
         scratch_copy.free(gpa);
+        self.groups.free(gpa);
         gpa.free(self.shortcut);
         gpa.free(self.logits);
         gpa.free(self.choices);
@@ -300,12 +309,7 @@ pub fn moeStep(
     if (streams_before_write.len != streams * dim) return error.Malformed;
     if (normed_after_write.len != dim or out.len != dim) return error.Malformed;
 
-    for (s.routed, 0..) |*mix, d| {
-        var sum: f32 = 0;
-        for (w.shortcut_reader, 0..) |logit, i| sum += ops.sigmoid(logit) * streams_before_write[i * dim + d];
-        mix.* = sum;
-    }
-    ops.rmsNorm(s.shortcut, s.routed, w.shortcut_pre_norm, shape.eps);
+    wide_residual.read(s.shortcut, streams_before_write, &w.shortcut_reader, w.shortcut_pre_norm, shape.eps);
     return moeFromShortcut(exec, s, w, experts, normed_after_write, out);
 }
 
@@ -335,7 +339,7 @@ pub fn moeFromShortcut(
 
     if (exec.tensix) |card| {
         if (card.hasLayer(experts.layer)) {
-            try runCardExperts(exec, card, shape, experts.layer, &.{s.latent_in}, &.{s.choices}, &.{s.expert_out});
+            try runCardExperts(exec, card, &s.groups, experts.layer, &.{s.latent_in}, &.{s.choices}, &.{s.expert_out});
         } else try runExperts(exec, s, experts);
     } else try runExperts(exec, s, experts);
 
@@ -401,9 +405,16 @@ pub const MtpExperts = struct {
     }
 };
 
+/// The parts that `Batch.spent` times: what each token does alone, the dense matrices, and the
+/// experts with their plan.
+pub const Stage = enum { rows, matrices, experts };
+
 /// Room for the per token values of a run of tokens, so each dense matrix is read once for
-/// the run. The experts still run one token after another with the buffers of `State`.
+/// the run. Experts on the host still run one token after another with the buffers of `State`, unless
+/// their math is integer.
 pub const Batch = struct {
+    /// The normed shortcut input. The caller of `moeBatch` fills it with `wide_residual.read` of the
+    /// streams as they were before the mixer wrote.
     shortcut: [][]f32,
     logits: [][]f32,
     latent_in: [][]f32,
@@ -416,77 +427,50 @@ pub const Batch = struct {
     hidden_in: [][]const f32,
     choices: [][]ops.Choice,
     expert_out: [][]f32,
+    groups: ?Groups = null,
     integer: IntegerScratch = .{},
+    spent: [@typeInfo(Stage).@"enum".field_names.len]u64 = @splat(0),
+
+    fn lap(self: *Batch, stage: Stage, at: *u64) void {
+        const now = profile.now();
+        self.spent[@backingInt(stage)] += now - at.*;
+        at.* = now;
+    }
 
     pub fn alloc(gpa: std.mem.Allocator, shape: Shape, width: usize) error{OutOfMemory}!Batch {
         var self: Batch = std.mem.zeroInit(Batch, .{});
         errdefer self.free(gpa);
-        self.shortcut = try rows(gpa, width, shape.dim);
-        self.logits = try rows(gpa, width, shape.experts);
-        self.latent_in = try rows(gpa, width, shape.latent);
-        self.latent_normed = try rows(gpa, width, shape.latent);
-        self.hidden = try rows(gpa, width, @max(shape.shared_hidden, shape.dense_hidden));
-        self.routed = try rows(gpa, width, shape.dim);
-        self.shared = try rows(gpa, width, shape.dim);
+        self.shortcut = try packed_rows.alloc(f32, gpa, width, shape.dim);
+        self.logits = try packed_rows.alloc(f32, gpa, width, shape.experts);
+        self.latent_in = try packed_rows.alloc(f32, gpa, width, shape.latent);
+        self.latent_normed = try packed_rows.alloc(f32, gpa, width, shape.latent);
+        self.hidden = try packed_rows.alloc(f32, gpa, width, @max(shape.shared_hidden, shape.dense_hidden));
+        self.routed = try packed_rows.alloc(f32, gpa, width, shape.dim);
+        self.shared = try packed_rows.alloc(f32, gpa, width, shape.dim);
         self.out_views = try gpa.alloc([]f32, width);
         self.in_views = try gpa.alloc([]const f32, width);
         self.hidden_in = try gpa.alloc([]const f32, width);
-        self.choices = try choiceRows(gpa, width, shape.top_k);
-        self.expert_out = try rows(gpa, width, shape.top_k * shape.latent);
+        self.choices = try packed_rows.alloc(ops.Choice, gpa, width, shape.top_k);
+        self.groups = try .alloc(gpa, shape.experts, shape.top_k, width);
+        self.expert_out = try packed_rows.alloc(f32, gpa, width, shape.top_k * shape.latent);
         return self;
     }
 
     /// Selects room for the integer expert math at the width of this batch.
     pub fn useInteger(self: *Batch, gpa: std.mem.Allocator, shape: Shape) error{OutOfMemory}!void {
         self.integer.free(gpa);
-        self.integer = try IntegerScratch.alloc(gpa, shape, self.shortcut.len);
+        self.integer = try IntegerScratch.alloc(gpa, shape, @min(self.shortcut.len, max_run));
     }
 
     pub fn free(self: *Batch, gpa: std.mem.Allocator) void {
         self.integer.free(gpa);
-        if (self.choices.len > 0) {
-            for (self.choices) |row| gpa.free(row);
-            gpa.free(self.choices);
-        }
-        if (self.expert_out.len > 0) {
-            for (self.expert_out) |row| gpa.free(row);
-            gpa.free(self.expert_out);
-        }
+        if (self.groups) |groups| groups.free(gpa);
+        packed_rows.free(ops.Choice, gpa, self.choices);
         if (self.hidden_in.len > 0) gpa.free(self.hidden_in);
         if (self.in_views.len > 0) gpa.free(self.in_views);
         if (self.out_views.len > 0) gpa.free(self.out_views);
-        inline for (.{ "shared", "routed", "hidden", "latent_normed", "latent_in", "logits", "shortcut" }) |name| {
-            const list = @field(self, name);
-            if (list.len > 0) {
-                for (list) |row| gpa.free(row);
-                gpa.free(list);
-            }
-        }
+        inline for (.{ "expert_out", "shared", "routed", "hidden", "latent_normed", "latent_in", "logits", "shortcut" }) |name| packed_rows.free(f32, gpa, @field(self, name));
         self.* = undefined;
-    }
-
-    fn choiceRows(gpa: std.mem.Allocator, count: usize, len: usize) error{OutOfMemory}![][]ops.Choice {
-        const out = try gpa.alloc([]ops.Choice, count);
-        errdefer gpa.free(out);
-        var made: usize = 0;
-        errdefer for (out[0..made]) |row| gpa.free(row);
-        for (out) |*row| {
-            row.* = try gpa.alloc(ops.Choice, len);
-            made += 1;
-        }
-        return out;
-    }
-
-    fn rows(gpa: std.mem.Allocator, count: usize, len: usize) error{OutOfMemory}![][]f32 {
-        const out = try gpa.alloc([]f32, count);
-        errdefer gpa.free(out);
-        var made: usize = 0;
-        errdefer for (out[0..made]) |row| gpa.free(row);
-        for (out) |*row| {
-            row.* = try gpa.alloc(f32, len);
-            made += 1;
-        }
-        return out;
     }
 };
 
@@ -495,7 +479,6 @@ const Tokens = struct {
     b: *Batch,
     w: loader.MoeWeights,
     shape: Shape,
-    befores: []const []const f32,
     outs: []const []f32,
     failed: std.atomic.Value(bool) = .init(false),
 
@@ -505,17 +488,6 @@ const Tokens = struct {
                 for (first..last) |t| one(@ptrCast(@alignCast(ctx)), t);
             }
         }.run;
-    }
-
-    fn shortcut(self: *Tokens, t: usize) void {
-        const dim = self.shape.dim;
-        const mix = self.b.routed[t];
-        @memset(mix, 0);
-        for (self.w.shortcut_reader, 0..) |logit, i| {
-            const gate = ops.sigmoid(logit);
-            for (mix, self.befores[t][i * dim ..][0..dim]) |*m, v| m.* += gate * v;
-        }
-        ops.rmsNorm(self.b.shortcut[t], mix, self.w.shortcut_pre_norm, self.shape.eps);
     }
 
     fn choose(self: *Tokens, t: usize) void {
@@ -545,7 +517,7 @@ const Tokens = struct {
 };
 
 /// `moeStep` for several tokens in order. Every dense matrix is read once for all of them,
-/// and each token gets the values that `moeStep` gives it. `befores[t]` and `normeds[t]` are
+/// and each token gets the values that `moeStep` gives it. `b.shortcut[t]` and `normeds[t]` are
 /// the inputs of token `t`, and `outs[t]` gets its update.
 pub fn moeBatch(
     exec: *const Context,
@@ -554,20 +526,19 @@ pub fn moeBatch(
     scratch: gemv.BatchScratch,
     w: loader.MoeWeights,
     experts: Experts,
-    befores: []const []const f32,
     normeds: []const []const f32,
     outs: []const []f32,
 ) Error!void {
     const shape = s.shape;
     const dim = shape.dim;
     const n = outs.len;
-    if (befores.len != n or normeds.len != n or n > b.shortcut.len) return error.Malformed;
+    if (n == 0 or normeds.len != n or n > b.shortcut.len) return error.Malformed;
 
     for (0..n) |t| {
-        if (befores[t].len != streams * dim or normeds[t].len != dim or outs[t].len != dim) return error.Malformed;
+        if (normeds[t].len != dim or outs[t].len != dim) return error.Malformed;
     }
-    var tokens: Tokens = .{ .b = b, .w = w, .shape = shape, .befores = befores, .outs = outs };
-    exec.run(n, n, &tokens, Tokens.range(Tokens.shortcut));
+    var clock = profile.now();
+    var tokens: Tokens = .{ .b = b, .w = w, .shape = shape, .outs = outs };
     for (0..n) |t| b.in_views[t] = b.shortcut[t];
     try products(exec, scratch, n, &.{
         .{ .tensor = w.gate, .rows = b.logits, .len = 0, .xs = b.in_views[0..n] },
@@ -575,16 +546,19 @@ pub fn moeBatch(
         .{ .tensor = w.shared_w1, .rows = b.hidden, .len = shape.shared_hidden, .xs = normeds },
     });
 
+    b.lap(.matrices, &clock);
     exec.run(n, n, &tokens, Tokens.range(Tokens.choose));
+    b.lap(.rows, &clock);
     if (tokens.failed.load(.acquire)) return error.ComputeFailed;
     const on_card = exec.tensix != null and exec.tensix.?.hasLayer(experts.layer);
-    if (on_card) try runCardExperts(exec, exec.tensix.?, shape, experts.layer, b.latent_in[0..n], b.choices[0..n], b.expert_out[0..n]);
+    if (on_card) try runCardExperts(exec, exec.tensix.?, &b.groups.?, experts.layer, b.latent_in[0..n], b.choices[0..n], b.expert_out[0..n]);
     const integer = !on_card and s.integer != null and experts.view != null;
     if (integer) {
-        if (n > max_run) return error.Malformed;
-        var latents: [max_run][]const f32 = undefined;
-        for (latents[0..n], b.latent_in[0..n]) |*view, row| view.* = row;
-        try runIntegerExperts(exec, s, &b.integer, experts, latents[0..n], b.choices[0..n], b.expert_out[0..n], null);
+        var at: usize = 0;
+        while (at < n) : (at += max_run) {
+            const end = @min(at + max_run, n);
+            try runIntegerExperts(exec, s, &b.integer, experts, b.latent_in[at..end], b.choices[at..end], b.expert_out[at..end], null);
+        }
     }
     for (0..n) |t| {
         if (!integer and !on_card) {
@@ -594,37 +568,22 @@ pub fn moeBatch(
             @memcpy(b.expert_out[t], s.expert_out);
         }
     }
+    b.lap(.experts, &clock);
     exec.run(n, n, &tokens, Tokens.range(Tokens.combine));
     for (0..n) |t| b.in_views[t] = b.latent_normed[t];
     for (0..n) |t| b.hidden_in[t] = b.hidden[t][0..shape.shared_hidden];
+    b.lap(.rows, &clock);
     try products(exec, scratch, n, &.{
         .{ .tensor = w.up_proj, .rows = b.routed, .len = 0, .xs = b.in_views[0..n] },
         .{ .tensor = w.shared_w2, .rows = b.shared, .len = 0, .xs = b.hidden_in[0..n] },
     });
-
+    b.lap(.matrices, &clock);
     exec.run(n, n, &tokens, Tokens.range(Tokens.finish));
+    b.lap(.rows, &clock);
 }
 
-fn runCardExperts(exec: *const Context, card: *tensix.Tensix, shape: Shape, layer: usize, latents: []const []const f32, choices: []const []const ops.Choice, outs: []const []f32) Error!void {
-    var members: [max_groups]tensix.Member = undefined;
-    var groups: [max_groups]tensix.Group = undefined;
-    var count: usize = 0;
-    var used: usize = 0;
-    if (latents.len * shape.top_k > max_groups) return error.Malformed;
-    for (choices, 0..) |list, t| for (list) |choice| {
-        const known = for (groups[0..count]) |g| {
-            if (g.expert == choice.id) break true;
-        } else false;
-        if (known) continue;
-        const first = used;
-        for (choices[t..], t..) |other, u| for (other, 0..) |c, slot| if (c.id == choice.id) {
-            members[used] = .{ .token = @intCast(u), .slot = @intCast(slot) };
-            used += 1;
-        };
-        groups[count] = .{ .expert = choice.id, .members = members[first..used] };
-        count += 1;
-    };
-    card.experts(exec, layer, latents, groups[0..count], outs) catch |err| {
+fn runCardExperts(exec: *const Context, card: *tensix.Tensix, groups: *Groups, layer: usize, latents: []const []const f32, choices: []const []const ops.Choice, outs: []const []f32) Error!void {
+    card.experts(exec, layer, latents, groups.build(choices, false), outs) catch |err| {
         std.log.err("Tenstorrent card: {t}", .{err});
         return error.Malformed;
     };
@@ -652,31 +611,33 @@ pub fn denseBatch(
 ) Error!void {
     const shape = s.shape;
     const n = outs.len;
-    if (normeds.len != n or n > b.shortcut.len) return error.Malformed;
+    if (n == 0 or normeds.len != n or n > b.shortcut.len) return error.Malformed;
 
     try products(exec, scratch, n, &.{.{ .tensor = w.w1, .rows = b.hidden, .len = shape.dense_hidden, .xs = normeds }});
     var work: Activate = .{ .rows = b.hidden[0..n], .len = shape.dense_hidden };
     exec.run(n, n, &work, Activate.range);
     for (0..n) |t| b.hidden_in[t] = b.hidden[t][0..shape.dense_hidden];
-    try gemv.projectBatchMany(exec, &.{.{ .outs = outs, .tensor = w.w2, .xs = b.hidden_in[0..n] }}, scratch);
+    try gemv.projectBlocks(exec, &.{.{ .outs = outs, .tensor = w.w2, .xs = b.hidden_in[0..n] }}, scratch);
 }
 
 /// One matrix of `products`. The output of token `t` is `rows[t]`, cut to `len` values when `len` is not zero.
 const Product = struct { tensor: Tensor, rows: [][]f32, len: usize, xs: []const []const f32 };
 
+/// Most rows in one call, and the most that the experts of the host take together.
+pub const max_block = tensix.block_rows;
 const max_run = 32;
 
 /// Multiplies each matrix with its inputs, as one group.
 fn products(exec: *const Context, scratch: gemv.BatchScratch, n: usize, items: []const Product) Error!void {
-    if (n > max_run or items.len > 3) return error.Malformed;
-    var views: [3][max_run][]f32 = undefined;
+    if (n > max_block or items.len > 3) return error.Malformed;
+    var views: [3][max_block][]f32 = undefined;
     var list: [3]gemv.BatchProjection = undefined;
     for (items, views[0..items.len], list[0..items.len]) |item, *column, *entry| {
         const len = if (item.len == 0) @as(usize, @intCast(item.tensor.dims[0])) else item.len;
         for (column[0..n], item.rows[0..n]) |*view, row| view.* = row[0..len];
         entry.* = .{ .outs = column[0..n], .tensor = item.tensor, .xs = item.xs };
     }
-    try gemv.projectBatchMany(exec, list[0..items.len], scratch);
+    try gemv.projectBlocks(exec, list[0..items.len], scratch);
 }
 
 /// Buffers of the integer expert path for `width` tokens.

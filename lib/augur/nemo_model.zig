@@ -16,6 +16,7 @@ const engine_nemo = @import("engine_nemo.zig");
 const jit = @import("jit.zig");
 const loader = @import("nemo_loader.zig");
 const near_experts = @import("near_experts.zig");
+const huge = @import("huge.zig");
 const nemo = @import("nemo.zig");
 const nemo_batch = @import("nemo_batch.zig");
 const tensix = @import("tensix.zig");
@@ -43,6 +44,7 @@ pub const full_slots = resident.max_slots;
 /// The most conversations with `Device.tenstorrent`.
 pub const card_slots = engine_nemo.max_rows;
 pub const block_bytes = resident.block_bytes;
+pub const max_block = nemo_batch.max_block;
 /// How `Device.full` divides the layers over several devices.
 pub const share = resident.share;
 
@@ -107,6 +109,10 @@ pub const Device = union(enum) {
         tiles: usize = 119,
         clock: tensix.ClockMode = .auto,
         slots: usize = 1,
+        /// The most prompt tokens that one pass reads, 32 to `max_block`. With more than 32 the matrices
+        /// of reading also get a copy on every card, when they fit, so that each card takes rows of its
+        /// own.
+        block: usize = max_block,
     },
 };
 
@@ -177,6 +183,11 @@ pub const Report = struct {
     card_matrices: usize = 0,
     card_layers: usize = 0,
     card_layers_all: usize = 0,
+    /// The matrices with a copy on every card, and the card memory that the copies need. They are left
+    /// out when the cards have no room for them.
+    card_copies: usize = 0,
+    card_copies_need: u64 = 0,
+    card_copies_dropped: bool = false,
 
     fault_buffer: [256]u8 = undefined,
     fault_len: usize = 0,
@@ -573,23 +584,26 @@ pub const Model = struct {
         report.card_have = tensix.memory(gpa, cards, &report.bad_card) catch return error.CardUnavailable;
         report.card_need = try cardNeed(gpa, &self.weights, head);
         if (report.card_have != 0 and report.card_need > report.card_have) return error.CardsTooSmall;
+        report.card_copies_need = try copiesNeed(gpa, &self.weights, head, cards.len);
+        const copies = copiesFit(wanted.block, cards.len, report.card_need, report.card_copies_need, report.card_have);
+        report.card_copies_dropped = !copies and wanted.block > engine_nemo.max_rows and cards.len > 1;
 
         const start = now(io);
-        const card = try tensix.Tensix.open(gpa, io, .{ .cards = cards, .tiles = wanted.tiles, .clock = wanted.clock });
+        const card = try tensix.Tensix.open(gpa, io, .{ .cards = cards, .tiles = wanted.tiles, .clock = wanted.clock, .rows = wanted.block, .copies = copies });
         errdefer card.close();
         reached(options, report, .cards_open);
 
         report.step = .cards;
-        try loadCards(gpa, card, &self.weights, head, report);
+        try loadCards(gpa, card, &self.weights, head, copies, report);
         report.card_bytes = card.engine.bytesUsed();
         report.card_ns = since(io, start);
 
         context.tensix = card;
         var shape_state = try nemo.State.alloc(gpa, context, &self.weights, self.config, 2);
         defer shape_state.free();
-        var batch = try nemo_batch.Batch.alloc(gpa, &shape_state, self.config, engine_nemo.max_rows);
+        var batch = try nemo_batch.Batch.alloc(huge.allocator, &shape_state, self.config, wanted.block);
         errdefer batch.free();
-        if (self.kernels != null) try batch.moe.useInteger(gpa, shape_state.moe.shape);
+        if (self.kernels != null) try batch.moe.useInteger(batch.gpa, shape_state.moe.shape);
 
         self.tensix = card;
         self.rows = batch;
@@ -633,6 +647,20 @@ pub const Model = struct {
     /// Positions a server or a chat keeps per conversation when the caller does not say.
     pub fn serveWindow(self: *const Model) u32 {
         return if (self.device_model != null) resident.capacity else serve_window;
+    }
+
+    /// Writes what the passes on the cards did since the model opened, and where their time went.
+    pub fn printPasses(self: *const Model, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const batch = if (self.rows) |*batch| batch else return;
+        try batch.reading.print(w, "reading");
+        try batch.writing.print(w, "writing");
+        const drafts = batch.spent[@backingInt(nemo_batch.Part.draft)];
+        if (drafts != 0) try w.print("the drafting head took {d:.0} ms in total\n", .{@as(f64, @floatFromInt(drafts)) / 1e6});
+    }
+
+    /// The rows of the widest pass that reads a prompt, or zero when the model has no such pass.
+    pub fn promptRows(self: *const Model) usize {
+        return if (self.rows) |*batch| batch.width else 0;
     }
 
     /// The experts run on the host in every mode. With a device, the other matrices run there.
@@ -775,7 +803,8 @@ pub const Model = struct {
 fn cardOptionsFit(options: Options) bool {
     const wanted = options.device.tenstorrent;
     return options.dense_quant == .none and (options.draft_depth == null or wanted.slots == 1) and !options.expert_load.onDevice() and
-        wanted.slots >= 1 and wanted.slots <= engine_nemo.max_rows and wanted.cards.len <= tensix.max_cards;
+        wanted.slots >= 1 and wanted.slots <= engine_nemo.max_rows and wanted.cards.len <= tensix.max_cards and
+        wanted.block >= engine_nemo.max_rows and wanted.block <= max_block;
 }
 
 /// The least card memory that the weights take. The cards keep each value in 8 bits and each tile of
@@ -801,9 +830,44 @@ fn cardNeed(gpa: Allocator, weights: *loader.NemoModel, head: ?*loader.MtpWeight
     return sum / 1024 * 1088;
 }
 
-/// Puts every dense matrix and the experts of every layer on the cards. A matrix that is not
-/// bf16 fails with `error.NotBf16`, and `report.fault` names it.
-fn loadCards(gpa: Allocator, card: *tensix.Tensix, weights: *loader.NemoModel, head: ?*loader.MtpWeights, report: *Report) !void {
+/// The matrices that every token of a prompt needs. The output head is for the last one only, and the
+/// drafting head needs what its cache holds.
+fn readingMatrices(gpa: Allocator, weights: *loader.NemoModel, head: ?*loader.MtpWeights) ![]*weights_mod.Tensor {
+    var list: std.ArrayList(*weights_mod.Tensor) = .empty;
+    errdefer list.deinit(gpa);
+    try loader.tokenMatrices(weights, &list, gpa);
+    var kept: usize = 0;
+    for (list.items) |t| if (t != &weights.output) {
+        list.items[kept] = t;
+        kept += 1;
+    };
+    list.shrinkRetainingCapacity(kept);
+    if (head) |w| try list.appendSlice(gpa, &.{ &w.linear, &w.sparse.wk, &w.sparse.wv, &w.sparse.indexer.wk });
+    return list.toOwnedSlice(gpa);
+}
+
+/// The card memory that a copy of the matrices of reading on each of `cards` cards takes. A block has
+/// 128 outputs also when the matrix ends before.
+fn copiesNeed(gpa: Allocator, weights: *loader.NemoModel, head: ?*loader.MtpWeights, cards: usize) !u64 {
+    const list = try readingMatrices(gpa, weights, head);
+    defer gpa.free(list);
+    var sum: u64 = 0;
+    for (list) |t| sum += std.mem.alignForward(u64, t.dims[0], 128) * t.dims[1];
+    return sum / 1024 * 1088 * cards;
+}
+
+/// Whether the copies go on the cards. Five percent of the memory stays free for what the estimate
+/// misses.
+fn copiesFit(block: usize, cards: usize, need: u64, copies: u64, have: u64) bool {
+    if (tensix.callRows(true, cards, block) < 2 * engine_nemo.max_rows) return false;
+    return have == 0 or (need + copies) / 20 * 21 <= have;
+}
+
+/// Puts every dense matrix and the experts of every layer on the cards. With `copies` the matrices of
+/// reading also go on every card. A matrix that is not bf16 fails with `error.NotBf16`, and `report.fault` names it.
+fn loadCards(gpa: Allocator, card: *tensix.Tensix, weights: *loader.NemoModel, head: ?*loader.MtpWeights, copies: bool, report: *Report) !void {
+    const reading = if (copies) try readingMatrices(gpa, weights, head) else &.{};
+    defer gpa.free(reading);
     var list: std.ArrayList(*weights_mod.Tensor) = .empty;
     defer list.deinit(gpa);
     try loader.tokenMatrices(weights, &list, gpa);
@@ -813,7 +877,9 @@ fn loadCards(gpa: Allocator, card: *tensix.Tensix, weights: *loader.NemoModel, h
             report.setFault(t.name);
             return error.NotBf16;
         }
-        try card.addMatrix(t.*);
+        const both = std.mem.indexOfScalar(*weights_mod.Tensor, reading, t) != null;
+        try card.addMatrixAs(t.*, if (both) .both else .split);
+        report.card_copies += @intFromBool(both);
         report.card_matrices += 1;
     }
     for (0..weights.moe.len) |layer| {
@@ -838,6 +904,22 @@ fn now(io: std.Io) std.Io.Clock.Timestamp {
 
 fn since(io: std.Io, start: std.Io.Clock.Timestamp) u64 {
     return @intCast(@max(0, start.durationTo(now(io)).raw.nanoseconds));
+}
+
+test "the copies need room, cards to share the rows and a wide block" {
+    const gib = 1 << 30;
+    try std.testing.expect(copiesFit(256, 4, 97 * gib, 14 * gib, 127 * gib));
+    try std.testing.expect(!copiesFit(256, 4, 97 * gib, 25 * gib, 127 * gib));
+    // A driver that does not say how much there is gets a try.
+    try std.testing.expect(copiesFit(256, 4, 97 * gib, 25 * gib, 0));
+    try std.testing.expect(!copiesFit(32, 4, 97 * gib, 14 * gib, 127 * gib));
+    try std.testing.expect(!copiesFit(256, 1, 1, 1, 127 * gib));
+}
+
+test "a block of the cards has 32 to 256 rows" {
+    for ([_]usize{ 31, 32, 256, 257 }, [_]bool{ false, true, true, false }) |block, fits| {
+        try std.testing.expectEqual(fits, cardOptionsFit(.{ .device = .{ .tenstorrent = .{ .block = block } } }));
+    }
 }
 
 test "drafts on the cards take one slot" {

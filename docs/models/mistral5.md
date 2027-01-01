@@ -28,6 +28,19 @@ answers before you use it.
 drafting head keep 8 bits. `q4+head`, or `.q4_head`, is `q4` with the output head as 8 bit
 blocks. The scores change more than with `q8`, so test the answers before you use it.
 
+## On Tenstorrent cards
+
+```sh
+augur serve -m DIR --compute tenstorrent --cards 0,1,2,3 -t 16 --slots 1 \
+  --cluster --mtp --mtp-depth 2
+```
+
+With `--compute tenstorrent`, one pass reads up to 256 prompt tokens. `--slab N` sets a
+smaller number, from 32 on. The cards run the matrices and all experts, and the host runs the
+recurrent mixers, the sparse attention and the choice of the experts. The matrices that
+every prompt token needs also get a copy on each card, about 3.5 GiB for a card. When the
+cards have no room for the copies, Augur says so and reads prompts slower.
+
 ## Several cards
 
 `--nemo-parts` divides the layers over several NVIDIA cards. Each part is a card and its number
@@ -89,6 +102,23 @@ The scores change a little, because the card rounds in another way than the host
 several models, use `.expert_load = .vram` or `.vram_ram` and `.expert_lists = .{"zig.json"}`.
 Without `--no-nemo-block-prefill`, the server still pins all experts in host memory for fast
 prompt reading, in every mode.
+
+## How the answers are checked
+
+- `zig build test` compares each kind of layer, and small complete models, with a second
+  implementation in double precision or with values from one in numpy. Some of these tests use
+  rows of the real checkpoint. The drafts are tested against plain decoding.
+- `zig build nemo-check -- DIR` runs the released checkpoint on the CPU. It compares the
+  size of the stream after every sublayer, the five best scores and the first answer tokens with
+  the numpy implementation.
+- `--score-ids` gives the log probability of known answers, so two builds or two targets can be
+  compared over many tokens. See [token-ids.md](../token-ids.md).
+
+The numpy implementation is our own. It follows the vLLM code that Mistral published for this
+model, but nobody ran both on the same tokens yet. That code also rounds some weights and inputs
+to 8 bits, and Augur does not, so small differences are expected. Above 2,048 tokens the sparse
+attention starts to choose positions. There, only synthetic data checks it against the second
+implementation.
 
 ## Overlays
 

@@ -1,21 +1,24 @@
 # Benchmarks
 
 The speeds are in tokens per second. "Writing" is the speed of the answer for one user,
-without the time to read the prompt. Results with drafts are at temperature 0, because
-drafts need it. Other temperatures write slower.
+without the time to read the prompt. The temperature is 0 where a table does not name one.
 [profiling.md](profiling.md#compare-speeds) says how to compare speeds.
 
 ## Tenstorrent QuietBox (Blackhole)
 
 ### Qwen3.8-Flash-Next
 
-One user, 8 different questions of each size, 512 answer tokens, 4 drafts, on 2027-01-01.
+One user, 8 different questions of each size, 512 answer tokens, 4 drafts, the mean of two
+runs on 2027-01-01. Temperature 0.6 has one run.
 
-| Prompt | Reading | First token | Writing |
-| ------ | ------- | ----------- | ------- |
-| about 30 tokens | | 0.15 s | 83.4 |
-| about 900 tokens | 1,052 | 0.87 s | 82.4 |
-| about 8,000 tokens | 657 | 12.2 s | 80.3 |
+| Prompt | Reading | First token | Writing | Writing, temperature 0.6 |
+| ------ | ------- | ----------- | ------- | ------------------------ |
+| about 30 tokens | | 0.36 s | 82.6 | 74.9 |
+| about 900 tokens | 1,103 | 0.83 s | 81.5 | 73.2 |
+| about 8,000 tokens | 664 | 12.1 s | 76.4 | |
+
+The word sequence table stays in the checkpoint file. Writing is slower while its pages are not
+in memory yet: 52 to 59 for the first questions after another model had filled the memory.
 
 ```sh
 augur serve -m DIR --compute tenstorrent --cards 0,1,2,3 -t 16 --slots 1 \
@@ -25,13 +28,13 @@ augur serve -m DIR --compute tenstorrent --cards 0,1,2,3 -t 16 --slots 1 \
 ### Mistral 5 Nano
 
 One user, 8 different questions of each size, 384 answer tokens, on 2027-01-01. The longest
-prompts are 2 questions with 256 answer tokens.
+prompts are 4 questions with 256 answer tokens.
 
-| Prompt | Reading | First token | Writing, 2 drafts | Writing, no drafts |
-| ------ | ------- | ----------- | ----------------- | ------------------ |
-| about 40 tokens | | 0.14 s | 67.7 | 58.6 |
-| about 870 tokens | 374 | 2.33 s | 68.3 | 53.0 |
-| about 6,700 tokens | 318 | 21.0 s | 55.1 | |
+| Prompt | Reading | First token | Writing, 2 drafts | 2 drafts, temperature 0.6 | No drafts |
+| ------ | ------- | ----------- | ----------------- | ------------------------- | --------- |
+| about 40 tokens | | 0.16 s | 86.8 | 83.9 | 68.2 |
+| about 870 tokens | 813 | 1.07 s | 93.7 | 91.9 | 66.9 |
+| about 7,900 tokens | 622 | 12.7 s | 80.7 | | |
 
 ```sh
 augur serve -m DIR --compute tenstorrent --cards 0,1,2,3 -t 16 --slots 1 \
@@ -43,19 +46,30 @@ Several users at the same time, short prompts, no drafts, 384 answer tokens, on 
 
 | Users | First token | Writing, each user | All users together |
 | ----- | ----------- | ------------------ | ------------------ |
-| 1 | 0.15 s | 58.6 | 57.5 |
-| 4 | 0.55 s | 37.2 | 141 |
-| 16 | 1.93 s | 18.3 | 267 |
-| 32 | 3.85 s | 11.0 | 315 |
+| 1 | 0.17 s | 68.2 | 66.4 |
+| 4 | 0.55 s | 42.4 | 160 |
+| 16 | 1.51 s | 19.4 | 288 |
+| 32 | 2.88 s | 11.6 | 340 |
 
 ## Ampere Altra M128-26, RTX 5070 (12GB), 512GB DDR4
 
 ### Mistral 5 Nano
 
-`--compute nvidia --nemo-resident --expert-math integer`, no drafts. Other programs used
-a part of the CPU during these runs.
+One user, 6 different questions of each size, 384 answer tokens, no drafts, on 2027-01-01.
+Another program used about 57 of the 128 cores during these runs.
+
+| Prompt | Reading | First token | Writing |
+| ------ | ------- | ----------- | ------- |
+| about 40 tokens | | 0.29 s | 63.3 |
+| about 890 tokens | 276 | 3.2 s | 63.0 |
+
+```sh
+augur serve -m DIR --compute nvidia --nemo-resident --dense-quant q8+head \
+  --expert-math integer --expert-load ram -t 80 --cluster --slots 1
+```
+
+Many requests, also with a part of the CPU in use by other programs:
 
 | Work | Date | Tokens/s |
 | ---- | ---- | -------- |
-| One user, writing | 2026-12-28 | 63 |
 | 296 requests from a file, 16 at a time, 80 threads, `--cluster --dense-quant q8+head`, start and reading included | 2026-12-27 | 127 |

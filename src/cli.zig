@@ -403,7 +403,7 @@ const specs = [_]Spec{
     .{ .opt = .card_delta_write, .group = .compute, .names = &.{"--card-delta-write"}, .meta = "MODE", .help = "Qwen only, with --card-delta on: on or off, run the delta nets on the cards also while one chat writes an answer, default as --card-delta" },
     .{ .opt = .card_experts, .group = .compute, .names = &.{"--card-experts"}, .meta = "MODE", .help = "Qwen only, with --card-hyper on: on or off, the router and the experts take their inputs from the cards while a prompt is read, default as --card-delta" },
     .{ .opt = .kv_cache, .group = .compute, .names = &.{"--kv-cache"}, .meta = "LIST", .help = "Qwen only: format of the attention cache per device, as device=format with commas between them, devices: cpu, formats: f32 or bf16, default cpu=f32" },
-    .{ .opt = .slab, .group = .compute, .names = &.{"--slab"}, .meta = "N", .help = "Qwen only: prompt tokens that one pass reads, 32 to 256, default 256 with --compute tenstorrent and 32 without" },
+    .{ .opt = .slab, .group = .compute, .names = &.{"--slab"}, .meta = "N", .help = "Qwen, and Mistral 5 Nano with --compute tenstorrent: prompt tokens that one pass reads, 32 to 256, default 256 with --compute tenstorrent and 32 without" },
     .{ .opt = .device, .group = .compute, .names = &.{ "-dev", "--device" }, .meta = "N", .help = "device ordinal for an explicit backend, default zero" },
     .{ .opt = .list_devices, .group = .compute, .names = &.{"--list-devices"}, .help = "print the available devices and exit" },
     .{ .opt = .perf_map, .group = .compute, .names = &.{"--perf-map"}, .help = "write /tmp/perf-<pid>.map so perf names the generated kernels" },

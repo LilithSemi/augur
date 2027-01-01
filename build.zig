@@ -181,6 +181,8 @@ pub fn build(b: *std.Build) void {
     run_nemo_check.addPassthruArgs();
     b.step("nemo-check", "Run the Mistral 5 Nano checkpoint check, pass the model directory after --").dependOn(&run_nemo_check.step);
 
+    b.step("install-nemo-check", "Install the Mistral 5 Nano checkpoint check").dependOn(&b.addInstallArtifact(nemo_check, .{}).step);
+
     const qwen_check_mod = b.createModule(.{
         .root_source_file = b.path("lib/augur/qwen_check.zig"),
         .target = target,
@@ -189,5 +191,6 @@ pub fn build(b: *std.Build) void {
     qwen_check_mod.addImport("augur", mod);
     qwen_check_mod.addImport("augur-weights", weights_mod);
     const qwen_check = b.addExecutable(.{ .name = "qwen-check", .root_module = qwen_check_mod });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = qwen_check_mod, .filters = test_filters })).step);
     b.step("qwen-check", "Install the Qwen3.8-Flash-Next checkpoint check").dependOn(&b.addInstallArtifact(qwen_check, .{}).step);
 }

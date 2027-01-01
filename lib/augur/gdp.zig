@@ -9,6 +9,8 @@ const std = @import("std");
 const augur_weights = @import("augur-weights");
 const gemv_mod = @import("gemv.zig");
 const Context = @import("Context.zig").Context;
+const packed_rows = @import("rows.zig");
+const profile = @import("profile.zig");
 const ops = @import("ops.zig");
 const nemo_loader = @import("nemo_loader.zig");
 const NemoConfig = @import("NemoConfig.zig").NemoConfig;
@@ -95,10 +97,13 @@ const Token = struct {
     }
 };
 
+/// On a cache line, so that no vector of a row lies in two lines.
+const Matrices = []align(std.atomic.cache_line) f32;
+
 pub const State = struct {
     shape: Shape,
     /// Recurrent matrices, `[head][v_dim][qk_dim]`.
-    s: []f32,
+    s: Matrices,
     /// The raw inputs of the previous `conv_kernel - 1` tokens, oldest first.
     conv: []f32,
     proj: []f32,
@@ -118,7 +123,7 @@ pub const State = struct {
         if (shape.householder == 0 or shape.conv_kernel < 2) return error.Malformed;
 
         const heads: usize = shape.heads;
-        const s = try gpa.alloc(f32, heads * shape.v_dim * shape.qk_dim);
+        const s = try gpa.alignedAlloc(f32, .fromByteUnits(std.atomic.cache_line), heads * shape.v_dim * shape.qk_dim);
         errdefer gpa.free(s);
         const conv = try gpa.alloc(f32, (shape.conv_kernel - 1) * shape.channels());
         errdefer gpa.free(conv);
@@ -228,9 +233,6 @@ const Mix = struct {
     state: *State,
     w: Weights,
     token: Token,
-    /// When set, the matrices go from `from` to `to` and `state.s` stays as it was.
-    to: ?[]f32 = null,
-    from: []const f32 = &.{},
 
     fn range(ctx: *anyopaque, first: usize, last: usize, slot: usize) void {
         _ = slot;
@@ -267,13 +269,9 @@ const Mix = struct {
         const log_decay = logDecay(self.w.a_log[h], self.token.decay[h], self.w.dt_bias[h]);
         st.log_decay[h] = log_decay;
 
-        const matrix = (self.to orelse st.s)[h * vd * kd ..][0 .. vd * kd];
+        const matrix = st.s[h * vd * kd ..][0 .. vd * kd];
         const decay = @exp(log_decay);
-        if (self.to != null) {
-            for (matrix, self.from[h * vd * kd ..][0 .. vd * kd]) |*e, from| e.* = from * decay;
-        } else {
-            for (matrix) |*e| e.* *= decay;
-        }
+        for (matrix) |*e| e.* *= decay;
         for (0..steps) |u| {
             const key = keys[u * kd ..][0..kd];
             const value = values[u * vd ..][0..vd];
@@ -297,13 +295,6 @@ const Mix = struct {
 
 fn mix(exec: *const Context, state: *State, w: Weights, token: Token) void {
     var work: Mix = .{ .state = state, .w = w, .token = token };
-    exec.run(state.shape.heads, state.shape.heads, &work, Mix.range);
-}
-
-/// One token that reads the matrices `from` and leaves the new matrices in `to`, so both versions exist
-/// afterwards. The convolution history still moves on.
-fn mixInto(exec: *const Context, state: *State, w: Weights, token: Token, from: []const f32, to: []f32) void {
-    var work: Mix = .{ .state = state, .w = w, .token = token, .to = to, .from = from };
     exec.run(state.shape.heads, state.shape.heads, &work, Mix.range);
 }
 
@@ -397,6 +388,8 @@ pub const Batch = struct {
     in_views: [][]const f32,
     out_views: [][]f32,
     gemv: gemv_mod.BatchScratch,
+    /// Room for `Block` of each worker.
+    block: []align(std.atomic.cache_line) f32,
     /// Time in the mixers of `stepRows`, without the projections.
     mix_ns: u64 = 0,
 
@@ -404,39 +397,23 @@ pub const Batch = struct {
         if (width == 0) return error.Malformed;
         var self: Batch = std.mem.zeroInit(Batch, .{ .width = width });
         errdefer self.free(gpa);
-        self.proj = try rows(gpa, width, shape.proj_len());
-        self.normed = try rows(gpa, width, shape.out_len());
+        self.proj = try packed_rows.alloc(f32, gpa, width, shape.proj_len());
+        self.normed = try packed_rows.alloc(f32, gpa, width, shape.out_len());
         self.in_views = try gpa.alloc([]const f32, width);
         self.out_views = try gpa.alloc([]f32, width);
-        self.gemv = try gemv_mod.BatchScratch.alloc(gpa, exec, width, shape.scratchCols());
+        self.block = try gpa.alignedAlloc(f32, .fromByteUnits(std.atomic.cache_line), exec.workers() * Block.room(shape));
+        self.gemv = try gemv_mod.BatchScratch.alloc(gpa, exec, @min(width, max_run), shape.scratchCols());
         return self;
     }
 
     pub fn free(self: *Batch, gpa: std.mem.Allocator) void {
         if (self.gemv.quant.len > 0) self.gemv.free(gpa);
+        if (self.block.len > 0) gpa.free(self.block);
         if (self.out_views.len > 0) gpa.free(self.out_views);
         if (self.in_views.len > 0) gpa.free(self.in_views);
-        freeRows(gpa, self.normed);
-        freeRows(gpa, self.proj);
+        packed_rows.free(f32, gpa, self.normed);
+        packed_rows.free(f32, gpa, self.proj);
         self.* = undefined;
-    }
-
-    fn rows(gpa: std.mem.Allocator, count: usize, len: usize) Error![][]f32 {
-        const out = try gpa.alloc([]f32, count);
-        errdefer gpa.free(out);
-        var made: usize = 0;
-        errdefer for (out[0..made]) |row| gpa.free(row);
-        for (out) |*row| {
-            row.* = try gpa.alloc(f32, len);
-            made += 1;
-        }
-        return out;
-    }
-
-    fn freeRows(gpa: std.mem.Allocator, out: [][]f32) void {
-        if (out.len == 0) return;
-        for (out) |row| gpa.free(row);
-        gpa.free(out);
     }
 };
 
@@ -448,7 +425,7 @@ pub fn chunk(exec: *const Context, state: *State, batch: *Batch, w: Weights, xs:
     const shape = state.shape;
     var at: usize = 0;
     while (at < xs.len) {
-        const n = @min(batch.width, xs.len - at);
+        const n = @min(batch.width, max_run, xs.len - at);
         const x_run = xs[at..][0..n];
         for (x_run) |x| std.debug.assert(x.len == shape.dim);
 
@@ -481,27 +458,290 @@ pub fn runsOf(states: anytype, out: []Run) []Run {
     return out[0..n];
 }
 
-const MixRows = struct {
+/// `Mix` for runs of rows, with the same values. A head needs only its own past, so the heads of a chat
+/// run beside each other. A row of a recurrent matrix needs only itself and the keys, so a few rows go
+/// through several tokens before the next rows do. They stay in the first cache, and so do the keys.
+const Block = struct {
     states: []const *State,
     runs: []const Run,
     w: Weights,
     proj: []const []f32,
     outs: []const []f32,
+    scratch: []align(std.atomic.cache_line) f32,
+    /// For one run that `keep` can cut short. Token 0 changes the matrices of the state, and each later
+    /// token leaves its matrices in `alt`.
+    spare: ?*Spare = null,
 
-    fn range(ctx: *anyopaque, first: usize, last: usize, _: usize) void {
-        const self: *const MixRows = @ptrCast(@alignCast(ctx));
+    /// Tokens that go through a head together, and matrix rows that go through them together.
+    const tile = 8;
+    const group = 8;
+
+    /// The parts of the scratch of one worker, for one head: the taps by tap and channel, and for
+    /// each token of a tile the channels after the convolution, the normed query and keys, the result,
+    /// and the decay and the step sizes.
+    const Room = struct {
+        taps: []f32,
+        mixed: []f32,
+        keys: []f32,
+        core: []f32,
+        factors: []f32,
+    };
+
+    fn sizes(shape: Shape) [5]usize {
+        const c = shape.channels() / shape.heads;
+        const kd: usize = shape.qk_dim;
+        return .{ c * shape.conv_kernel, tile * c, tile * kd * (shape.householder + 1), tile * shape.v_dim, tile * (shape.householder + 1) };
+    }
+
+    fn aligned(len: usize) usize {
+        return std.mem.alignForward(usize, len, std.atomic.cache_line / @sizeOf(f32));
+    }
+
+    fn room(shape: Shape) usize {
+        var sum: usize = 0;
+        for (sizes(shape)) |len| sum += aligned(len);
+        return sum;
+    }
+
+    fn roomOf(self: *const Block, slot: usize) Room {
         const shape = self.states[0].shape;
+        var out: Room = undefined;
+        var at = slot * room(shape);
+        inline for (@typeInfo(Room).@"struct".field_names, 0..) |name, i| {
+            const len = sizes(shape)[i];
+            @field(out, name) = self.scratch[at..][0..len];
+            at += aligned(len);
+        }
+        return out;
+    }
+
+    fn range(ctx: *anyopaque, first: usize, last: usize, slot: usize) void {
+        const self: *const Block = @ptrCast(@alignCast(ctx));
+        const heads = self.states[0].shape.heads;
+        const own = self.roomOf(slot);
+        for (first..last) |i| self.head(self.runs[i / heads], i % heads, own);
+    }
+
+    fn head(self: *const Block, run: Run, h: usize, own: Room) void {
+        const st = self.states[run.first];
+        const shape = st.shape;
+        const kd: usize = shape.qk_dim;
         const vd: usize = shape.v_dim;
-        for (first..last) |i| {
-            const run = self.runs[i / shape.heads];
-            const h = i % shape.heads;
-            // A head needs only its own past, so the heads of a chat run beside each other.
-            for (run.first..run.last) |t| {
-                const one: Mix = .{ .state = self.states[t], .w = self.w, .token = Token.of(shape, self.proj[t]) };
-                one.head(h);
-                @memcpy(self.outs[t][h * vd ..][0..vd], self.states[t].normed[h * vd ..][0..vd]);
+        const steps: usize = shape.householder;
+        const kernel: usize = shape.conv_kernel;
+        const q_off = shape.q_len();
+        const v_off = q_off + shape.k_len();
+        const count = kd + steps * kd + steps * vd;
+        const w = self.w;
+        // The channels of this head: where they are in a projection, where in `mixed`, and their taps.
+        const parts = [3]Part{
+            .{ .from = h * kd, .to = 0, .len = kd, .taps = w.q_conv[h * kd * kernel ..] },
+            .{ .from = q_off + h * steps * kd, .to = kd, .len = steps * kd, .taps = w.k_conv[h * steps * kd * kernel ..] },
+            .{ .from = v_off + h * steps * vd, .to = kd + steps * kd, .len = steps * vd, .taps = w.v_conv[h * steps * vd * kernel ..] },
+        };
+        for (parts) |p| spreadTaps(own.taps[p.to..], count, p.taps[0 .. p.len * kernel], kernel);
+        if (self.spare) |spare| self.save(spare, run, &parts);
+        const q_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(kd)));
+        const first = h * vd * kd;
+
+        var at = run.first;
+        while (at < run.last) : (at += tile) {
+            const n = @min(tile, run.last - at);
+            for (0..n) |i| {
+                const t = at + i;
+                const token = Token.of(shape, self.proj[t]);
+                const mixed = own.mixed[i * count ..][0..count];
+                for (parts) |p| self.convolveRow(run, t, p, own.taps, count, mixed);
+                // The query is behind the keys, as one more step that only reads.
+                const keys = own.keys[i * (steps + 1) * kd ..][0 .. (steps + 1) * kd];
+                l2Normalize(keys[steps * kd ..][0..kd], mixed[0..kd], q_scale, shape.l2_eps);
+                for (0..steps) |u| l2Normalize(keys[u * kd ..][0..kd], mixed[kd + u * kd ..][0..kd], 1.0, shape.l2_eps);
+                const factors = own.factors[i * (steps + 1) ..][0 .. steps + 1];
+                for (factors[0..steps], token.beta[h * steps ..][0..steps]) |*to, raw| to.* = ops.sigmoid(raw);
+                factors[steps] = @exp(logDecay(w.a_log[h], token.decay[h], w.dt_bias[h]));
+            }
+            var from: [tile][]const f32 = undefined;
+            var to: [tile][]f32 = undefined;
+            for (from[0..n], to[0..n], at - run.first..) |*a, *b, t| {
+                a.* = self.matrices(run, t -| 1)[first..][0 .. vd * kd];
+                b.* = self.matrices(run, t)[first..][0 .. vd * kd];
+            }
+            var r: usize = 0;
+            if (kd % lanes == 0) while (r + group <= vd) : (r += group) {
+                for (from[0..n], to[0..n], 0..) |a, b, i| advance(group, a[r * kd ..][0 .. group * kd], b[r * kd ..][0 .. group * kd], own, i, r, shape);
+            };
+            while (r < vd) : (r += 1) for (from[0..n], to[0..n], 0..) |a, b, i| advanceOne(a[r * kd ..][0..kd], b[r * kd ..][0..kd], own, i, r, shape);
+
+            for (0..n) |i| {
+                const core = own.core[i * vd ..][0..vd];
+                const gate = Token.of(shape, self.proj[at + i]).gate[h * vd ..][0..vd];
+                var k: usize = 0;
+                while (k + lanes <= vd) : (k += lanes) core[k..][0..lanes].* = @as(Vec, core[k..][0..lanes].*) * vector.silu(gate[k..][0..lanes].*);
+                while (k < vd) : (k += 1) core[k] *= ops.silu(gate[k]);
+                ops.rmsNorm(self.outs[at + i][h * vd ..][0..vd], core, w.o_norm[h * vd ..][0..vd], shape.norm_eps);
             }
         }
+        self.keepHistory(run, &parts);
+    }
+
+    const Part = struct { from: usize, to: usize, len: usize, taps: []const f32 };
+
+    /// The matrices after token `t` of a run.
+    fn matrices(self: *const Block, run: Run, t: usize) []f32 {
+        if (self.spare) |spare| if (t != 0) return spare.alt[t - 1];
+        return self.states[run.first].s;
+    }
+
+    /// Keeps the history and the inputs of the channels of `parts` for `keep`.
+    fn save(self: *const Block, spare: *Spare, run: Run, parts: []const Part) void {
+        const st = self.states[run.first];
+        const width = st.shape.channels();
+        for (parts) |p| {
+            for (0..st.shape.conv_kernel - 1) |j| @memcpy(spare.conv[j * width + p.from ..][0..p.len], st.conv[j * width + p.from ..][0..p.len]);
+            for (self.proj[run.first..run.last], 0..) |row, t| @memcpy(spare.inputs[t * width + p.from ..][0..p.len], row[p.from..][0..p.len]);
+        }
+    }
+
+    /// Writes tap `j` of channel `i` to `out[j * stride + i]`.
+    fn spreadTaps(out: []f32, stride: usize, taps: []const f32, kernel: usize) void {
+        const count = taps.len / kernel;
+        var i: usize = 0;
+        if (kernel == 4) while (i + lanes <= count) : (i += lanes) {
+            const all: @Vector(4 * lanes, f32) = taps[i * 4 ..][0 .. 4 * lanes].*;
+            inline for (0..4) |j| out[j * stride + i ..][0..lanes].* = @shuffle(f32, all, undefined, std.simd.iota(i32, lanes) * @as(@Vector(lanes, i32), @splat(4)) + @as(@Vector(lanes, i32), @splat(j)));
+        };
+        while (i < count) : (i += 1) for (0..kernel) |j| {
+            out[j * stride + i] = taps[i * kernel + j];
+        };
+    }
+
+    /// The raw channels of the token `back` places before row `t` of a run.
+    fn past(self: *const Block, run: Run, t: usize, back: usize) []const f32 {
+        const shape = self.states[run.first].shape;
+        const width = shape.channels();
+        if (t - run.first >= back) return self.proj[t - back][0..width];
+        const row = shape.conv_kernel - 1 + (t - run.first) - back;
+        return self.states[run.first].conv[row * width ..][0..width];
+    }
+
+    /// `convolve` for the channels of `p` and row `t`, which leaves the history as it is.
+    fn convolveRow(self: *const Block, run: Run, t: usize, p: Part, taps: []const f32, stride: usize, out: []f32) void {
+        const kernel: usize = self.states[run.first].shape.conv_kernel;
+        var done: usize = 0;
+        if (kernel == 4) {
+            var inputs: [4][]const f32 = undefined;
+            for (&inputs, 0..) |*in, j| in.* = self.past(run, t, 3 - j)[p.from..][0..p.len];
+            while (done + lanes <= p.len) : (done += lanes) {
+                var sum: Vec = @splat(0);
+                inline for (inputs, 0..) |in, j| sum += @as(Vec, in[done..][0..lanes].*) * @as(Vec, taps[j * stride + p.to + done ..][0..lanes].*);
+                out[p.to + done ..][0..lanes].* = vector.silu(sum);
+            }
+        }
+        for (done..p.len) |i| {
+            var sum: f32 = 0.0;
+            for (0..kernel) |j| sum += self.past(run, t, kernel - 1 - j)[p.from + i] * taps[j * stride + p.to + i];
+            out[p.to + i] = ops.silu(sum);
+        }
+    }
+
+    /// Makes the history the one after the run, for the channels of `parts`.
+    fn keepHistory(self: *const Block, run: Run, parts: []const Part) void {
+        const st = self.states[run.first];
+        const width = st.shape.channels();
+        const rows = st.shape.conv_kernel - 1;
+        // A row comes from a later one, so none is read after it was written.
+        for (0..rows) |j| {
+            const from = self.past(run, run.last, rows - j);
+            for (parts) |p| @memcpy(st.conv[j * width + p.from ..][0..p.len], from[p.from..][0..p.len]);
+        }
+    }
+
+    /// Takes one matrix row through token `i` of the tile, and leaves it in `row`.
+    fn advanceOne(from: []const f32, row: []f32, own: Room, i: usize, r: usize, shape: Shape) void {
+        const kd: usize = shape.qk_dim;
+        const steps: usize = shape.householder;
+        const keys = own.keys[i * (steps + 1) * kd ..];
+        const factors = own.factors[i * (steps + 1) ..][0 .. steps + 1];
+        const values = own.mixed[i * (kd + steps * (kd + shape.v_dim)) + (steps + 1) * kd ..];
+        for (row, from) |*e, v| e.* = v * factors[steps];
+        for (0..steps) |u| {
+            const key = keys[u * kd ..][0..kd];
+            axpy(row, key, factors[u] * (values[u * shape.v_dim + r] - dot(row, key)));
+        }
+        own.core[i * shape.v_dim + r] = dot(row, keys[steps * kd ..][0..kd]);
+    }
+
+    /// `advanceOne` for `n` rows from row `r` on. The change of one step and the product for the next
+    /// one are one pass over the rows.
+    fn advance(comptime n: usize, from: []const f32, rows: []f32, own: Room, i: usize, r: usize, shape: Shape) void {
+        const kd: usize = shape.qk_dim;
+        const vd: usize = shape.v_dim;
+        const steps: usize = shape.householder;
+        const keys = own.keys[i * (steps + 1) * kd ..][0 .. (steps + 1) * kd];
+        const factors = own.factors[i * (steps + 1) ..][0 .. steps + 1];
+        const values = own.mixed[i * (kd + steps * (kd + vd)) + (steps + 1) * kd ..];
+        var sums = pass(n, from, rows, kd, null, @splat(factors[steps]), keys[0..kd]);
+        for (0..steps) |u| {
+            var change: [n]f32 = undefined;
+            for (&change, sums, values[u * vd + r ..][0..n]) |*c, sum, v| c.* = factors[u] * (v - sum);
+            sums = pass(n, rows, rows, kd, keys[u * kd ..][0..kd], change, keys[(u + 1) * kd ..][0..kd]);
+        }
+        own.core[i * vd + r ..][0..n].* = sums;
+    }
+
+    /// Adds `change[k] * key` to row `k` of `from`, or multiplies the row by `change[k]` without a key. It
+    /// leaves the rows in `rows` and returns their products with `next`.
+    inline fn pass(comptime n: usize, from: []const f32, rows: []f32, kd: usize, key: ?[]const f32, change: [n]f32, next: []const f32) [n]f32 {
+        var sums: [n]Vec = @splat(@splat(0));
+        var at: usize = 0;
+        while (at < kd) : (at += lanes) {
+            const y: Vec = next[at..][0..lanes].*;
+            const x: Vec = if (key) |k| k[at..][0..lanes].* else undefined;
+            inline for (&sums, 0..) |*sum, k| {
+                const held: Vec = from[k * kd + at ..][0..lanes].*;
+                const factor: Vec = @splat(change[k]);
+                const value = if (key != null) @mulAdd(Vec, factor, x, held) else held * factor;
+                rows[k * kd + at ..][0..lanes].* = value;
+                sum.* = @mulAdd(Vec, value, y, sum.*);
+            }
+        }
+        return addLanes(n, sums);
+    }
+
+    /// The sum of the lanes of each vector, added in the order of the lanes as `@reduce` does.
+    inline fn addLanes(comptime n: usize, sums: [n]Vec) [n]f32 {
+        comptime std.debug.assert(n == 8);
+        var total: @Vector(n, f32) = undefined;
+        inline for (0..lanes / n) |half| {
+            var eight: [n]@Vector(n, f32) = undefined;
+            inline for (sums, &eight) |sum, *to| to.* = @shuffle(f32, sum, undefined, std.simd.iota(i32, n) + @as(@Vector(n, i32), @splat(half * n)));
+            inline for (transposed(eight), 0..) |column, k| total = if (half == 0 and k == 0) column else total + column;
+        }
+        return total;
+    }
+
+    fn transposed(rows: [8]@Vector(8, f32)) [8]@Vector(8, f32) {
+        var now = rows;
+        // Each turn exchanges blocks of 4, 2 and 1 values across the diagonal.
+        inline for (.{ 4, 2, 1 }) |size| {
+            const low: @Vector(8, i32), const high: @Vector(8, i32) = comptime masks: {
+                var a: [8]i32 = undefined;
+                var b: [8]i32 = undefined;
+                for (0..8) |k| {
+                    const second = k / size % 2 == 1;
+                    a[k] = if (second) ~@as(i32, k - size) else k;
+                    b[k] = if (second) ~@as(i32, k) else k + size;
+                }
+                break :masks .{ a, b };
+            };
+            inline for (0..8) |k| if (k / size % 2 == 0) {
+                const top = now[k];
+                const bottom = now[k + size];
+                now[k] = @shuffle(f32, top, bottom, low);
+                now[k + size] = @shuffle(f32, top, bottom, high);
+            };
+        }
+        return now;
     }
 };
 
@@ -509,32 +749,35 @@ const MixRows = struct {
 /// Each weight is read once for all rows.
 pub fn stepRows(exec: *const Context, states: []const *State, batch: *Batch, w: Weights, xs: []const []const f32, outs: []const []f32) Error!void {
     const n = states.len;
-    if (n == 0 or n > batch.width or n > max_run or xs.len != n or outs.len != n) return error.Malformed;
+    if (n == 0 or n > batch.width or n > max_block or xs.len != n or outs.len != n) return error.Malformed;
     const shape = states[0].shape;
-    var views: [6][max_run][]f32 = undefined;
+    var views: [6][max_block][]f32 = undefined;
     var items: [6]gemv_mod.BatchProjection = undefined;
     for (projectionSpans(shape, w), &views, &items) |span, *column, *item| {
         for (column[0..n], batch.proj[0..n]) |*view, row| view.* = row[span.at..][0..span.len];
         item.* = .{ .outs = column[0..n], .tensor = span.tensor, .xs = xs };
     }
-    try gemv_mod.projectBatchMany(exec, &items, batch.gemv);
-    var held: [max_run]Run = undefined;
+    try gemv_mod.projectBlocks(exec, &items, batch.gemv);
+    var held: [max_block]Run = undefined;
     const runs = runsOf(states, &held);
-    var work: MixRows = .{ .states = states, .runs = runs, .w = w, .proj = batch.proj[0..n], .outs = batch.normed[0..n] };
-    const at = @import("profile.zig").now();
-    exec.run(runs.len * shape.heads, runs.len * shape.heads, &work, MixRows.range);
-    batch.mix_ns += @import("profile.zig").now() - at;
+    const at = profile.now();
+    const tasks = runs.len * shape.heads;
+    var work: Block = .{ .states = states, .runs = runs, .w = w, .proj = batch.proj[0..n], .outs = batch.normed[0..n], .scratch = batch.block };
+    exec.run(tasks, tasks, &work, Block.range);
+    batch.mix_ns += profile.now() - at;
     for (batch.in_views[0..n], batch.normed[0..n]) |*view, row| view.* = row;
-    try gemv_mod.projectBatchMany(exec, &.{.{ .outs = outs, .tensor = w.wo, .xs = batch.in_views[0..n] }}, batch.gemv);
+    try gemv_mod.projectBlocks(exec, &.{.{ .outs = outs, .tensor = w.wo, .xs = batch.in_views[0..n] }}, batch.gemv);
 }
 
-/// Most tokens in one `verifyChunk`.
+/// Most tokens in one `verifyChunk`, and the most that a product on the host takes in one call.
 const max_run = 32;
+/// Most rows in one `stepRows`.
+pub const max_block = @import("tensix.zig").block_rows;
 
 /// What a layer needs to give back the tokens of a verify pass that are not kept.
 pub const Spare = struct {
     /// `alt[j]` holds the matrices after token `j + 1` of the pass.
-    alt: [][]f32,
+    alt: []Matrices,
     /// The convolution history from before the pass.
     conv: []f32,
     /// The raw convolution inputs of the tokens of the pass, `[token][channel]`.
@@ -542,12 +785,12 @@ pub const Spare = struct {
 
     pub fn alloc(gpa: std.mem.Allocator, shape: Shape, width: usize) Error!Spare {
         if (width == 0) return error.Malformed;
-        const alt = try gpa.alloc([]f32, width - 1);
+        const alt = try gpa.alloc(Matrices, width - 1);
         errdefer gpa.free(alt);
         var made: usize = 0;
         errdefer for (alt[0..made]) |m| gpa.free(m);
         for (alt) |*m| {
-            m.* = try gpa.alloc(f32, @as(usize, shape.heads) * shape.v_dim * shape.qk_dim);
+            m.* = try gpa.alignedAlloc(f32, .fromByteUnits(std.atomic.cache_line), @as(usize, shape.heads) * shape.v_dim * shape.qk_dim);
             made += 1;
         }
         const conv = try gpa.alloc(f32, (shape.conv_kernel - 1) * shape.channels());
@@ -572,7 +815,6 @@ pub fn verifyChunk(exec: *const Context, state: *State, batch: *Batch, spare: *S
     const shape = state.shape;
     if (n == 0 or n > batch.width or n - 1 > spare.alt.len or outs.len != n) return error.Malformed;
     for (xs) |x| std.debug.assert(x.len == shape.dim);
-    @memcpy(spare.conv, state.conv);
 
     if (n > max_run) return error.Malformed;
     var views: [6][max_run][]f32 = undefined;
@@ -582,24 +824,18 @@ pub fn verifyChunk(exec: *const Context, state: *State, batch: *Batch, spare: *S
         item.* = .{ .outs = column[0..n], .tensor = span.tensor, .xs = xs };
     }
     try gemv_mod.projectBatchMany(exec, &items, batch.gemv);
-    for (0..n) |t| {
-        const token = Token.of(shape, batch.proj[t]);
-        @memcpy(spare.inputs[t * shape.channels() ..][0..shape.channels()], token.qkv);
-        if (t == 0) {
-            mix(exec, state, w, token);
-        } else {
-            mixInto(exec, state, w, token, if (t == 1) state.s else spare.alt[t - 2], spare.alt[t - 1]);
-        }
-        @memcpy(batch.normed[t], state.normed);
-        batch.in_views[t] = batch.normed[t];
-    }
+    const at = profile.now();
+    var work: Block = .{ .states = &.{state}, .runs = &.{.{ .first = 0, .last = n }}, .w = w, .proj = batch.proj[0..n], .outs = batch.normed[0..n], .scratch = batch.block, .spare = spare };
+    exec.run(shape.heads, shape.heads, &work, Block.range);
+    batch.mix_ns += profile.now() - at;
+    for (batch.in_views[0..n], batch.normed[0..n]) |*view, row| view.* = row;
     try gemv_mod.projectBatchMany(exec, &.{.{ .outs = outs, .tensor = w.wo, .xs = batch.in_views[0..n] }}, batch.gemv);
 }
 
 /// Makes the state the one after the first `k` tokens of the last `verifyChunk`, which had `n`.
 pub fn keep(state: *State, spare: *Spare, n: usize, k: usize) void {
     std.debug.assert(k >= 1 and k <= n);
-    if (k >= 2) std.mem.swap([]f32, &state.s, &spare.alt[k - 2]);
+    if (k >= 2) std.mem.swap(Matrices, &state.s, &spare.alt[k - 2]);
     if (k == n) return;
     const width = state.shape.channels();
     const rows = state.shape.conv_kernel - 1;

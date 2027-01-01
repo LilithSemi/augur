@@ -124,6 +124,18 @@ test {
     _ = @import("augur/nemo_rows_test.zig");
     _ = @import("augur/tensix.zig");
     _ = @import("augur/expert_list.zig");
+    // A run with a test filter finds the tests of a file only when this list has it.
+    _ = @import("augur/nemo_model.zig");
+    _ = @import("augur/block.zig");
+    _ = @import("augur/engine.zig");
+    _ = @import("augur/loader.zig");
+    _ = @import("augur/mhc.zig");
+    _ = @import("augur/ops.zig");
+    _ = @import("augur/sample.zig");
+    _ = @import("augur/host_dot.zig");
+    _ = @import("augur/q6_int_test.zig");
+    _ = @import("augur/expert_groups.zig");
+    _ = @import("augur/rows.zig");
     _ = huge;
     _ = qwen;
     _ = @import("augur/nemo_resident/fixed.zig");

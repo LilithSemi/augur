@@ -13,17 +13,23 @@ const gemv = @import("gemv.zig");
 const Context = @import("Context.zig").Context;
 const ops = @import("ops.zig");
 const pool = @import("pool.zig");
+const packed_rows = @import("rows.zig");
 
 pub const Error = augur_weights.Error || kv_cache.Error;
 
 /// Below this many multiply-accumulates a pool range costs more than the work.
 const parallel_floor = 1 << 15;
 
-/// Most tokens in one `stepBatch`.
+/// Most rows in one call.
+pub const max_block = gdp.max_block;
 const max_run = 32;
 
-/// Rows go beside each other when the rows times this number reach the workers. Fewer rows
-/// split the heads of one row.
+/// The rows of one chat that one worker takes through the cache together, so that they share each key
+/// and value that comes from memory.
+const group_rows = 8;
+
+/// Rows go beside each other when the rows times this number reach the workers. Otherwise the workers
+/// share the positions of each row.
 const rows_beside = 2;
 
 const vector = @import("vector.zig");
@@ -66,10 +72,8 @@ pub const State = struct {
     kv: KvCache,
     /// `[max_ctx, index_dim]`, one indexer key per position.
     ik: []f32,
-    scores: []f32,
-    order: []u32,
+    held: Scratch,
     chosen: []u32,
-    probs: []f32,
     slots: usize,
     /// Positions the last step attended to, the first `picked` entries of `chosen`.
     picked: usize,
@@ -91,7 +95,6 @@ pub const State = struct {
         var kv = try KvCache.alloc(allocator, max_ctx, 1, dims.head_dim);
         errdefer kv.free(allocator);
 
-        const selected = @min(dims.topk, max_ctx);
         const slots = exec.workers();
         const q_len = @as(usize, dims.heads) * dims.head_dim;
         const iq_len = @as(usize, dims.index_heads) * dims.index_dim;
@@ -99,14 +102,8 @@ pub const State = struct {
 
         const ik = try allocator.alloc(f32, ik_len);
         errdefer allocator.free(ik);
-        const scores = try allocator.alloc(f32, max_ctx);
-        errdefer allocator.free(scores);
-        const order = try allocator.alloc(u32, max_ctx);
-        errdefer allocator.free(order);
-        const chosen = try allocator.alloc(u32, selected);
-        errdefer allocator.free(chosen);
-        const probs = try allocator.alloc(f32, dims.heads * selected);
-        errdefer allocator.free(probs);
+        var held: Scratch = try .alloc(allocator, 1, max_ctx, dims.topk, dims.heads, dims.head_dim);
+        errdefer held.free(allocator);
         const qin = try allocator.alloc(f32, dims.dim);
         errdefer allocator.free(qin);
         const iq = try allocator.alloc(f32, iq_len);
@@ -129,10 +126,8 @@ pub const State = struct {
             .dims = dims,
             .kv = kv,
             .ik = ik,
-            .scores = scores,
-            .order = order,
-            .chosen = chosen,
-            .probs = probs,
+            .held = held,
+            .chosen = held.chosen,
             .slots = slots,
             .picked = 0,
             .qin = qin,
@@ -150,10 +145,7 @@ pub const State = struct {
     pub fn free(self: *State, allocator: std.mem.Allocator) void {
         self.kv.free(allocator);
         allocator.free(self.ik);
-        allocator.free(self.scores);
-        allocator.free(self.order);
-        allocator.free(self.chosen);
-        allocator.free(self.probs);
+        self.held.free(allocator);
         allocator.free(self.qin);
         allocator.free(self.iq);
         allocator.free(self.iw);
@@ -218,8 +210,9 @@ fn attendAt(exec: *const Context, state: *State, w: *const SparseWeights, pos: u
         .keys = state.kv.keys(),
         .values = state.kv.values(),
     };
-    const own: RowScratch = .{ .scores = state.scores, .order = state.order, .chosen = state.chosen, .probs = state.probs };
-    state.picked = attendRow(exec, state.slots, d, input, own, state.attn).len;
+    var jobs = [1]AttendJob{.init(d, input, state.held.at(0), state.attn)};
+    attendFew(exec, state.slots, &jobs);
+    state.picked = jobs[0].sel.len;
 }
 
 /// What one row reads. `ik` holds the indexer keys of the positions the row may see.
@@ -238,76 +231,106 @@ const RowScratch = struct {
     order: []u32,
     chosen: []u32,
     probs: []f32,
+    /// The sum of the values of each span, `[span][head][head_dim]`.
+    parts: []f32,
+    /// The highest product and the sum of the weights of each span, `[span][2][head]`.
+    tops: []f32,
 };
 
-/// Scores, selects and attends one row. The result is the positions it attended to.
-fn attendRow(exec: *const Context, ways: usize, d: Dims, input: RowInput, s: RowScratch, out: []f32) []const u32 {
-    const n = input.ik.len / d.index_dim;
-    indexScores(exec, d, input.iq, input.iw, input.ik, s.scores[0..n]);
-    const sel = selectTopK(s.scores[0..n], d.topk, s.order[0..n], s.chosen);
-    attend(exec, ways, d, input, sel, s.probs, out);
-    return sel;
+/// Room for `places` rows that see up to `window` positions.
+const Scratch = struct {
+    window: usize = 0,
+    picks: usize = 0,
+    heads: usize = 0,
+    head_dim: usize = 0,
+    scores: []f32 = &.{},
+    order: []u32 = &.{},
+    chosen: []u32 = &.{},
+    probs: []f32 = &.{},
+    parts: []f32 = &.{},
+    tops: []f32 = &.{},
+
+    fn alloc(gpa: std.mem.Allocator, places: usize, window: usize, topk: usize, heads: usize, head_dim: usize) error{ OutOfMemory, Malformed }!Scratch {
+        var self: Scratch = .{ .window = window, .picks = @min(topk, window), .heads = heads, .head_dim = head_dim };
+        errdefer self.free(gpa);
+        const wide = std.math.mul(usize, places, window) catch return error.Malformed;
+        const spans = places * most_spans;
+        self.scores = try gpa.alloc(f32, wide);
+        self.order = try gpa.alloc(u32, wide);
+        self.chosen = try gpa.alloc(u32, places * self.picks);
+        self.probs = try gpa.alloc(f32, places * heads * self.picks);
+        self.parts = try gpa.alloc(f32, spans * heads * head_dim);
+        self.tops = try gpa.alloc(f32, spans * 2 * heads);
+        return self;
+    }
+
+    fn free(self: *Scratch, gpa: std.mem.Allocator) void {
+        inline for (.{ "scores", "order", "chosen", "probs", "parts", "tops" }) |name| if (@field(self, name).len > 0) gpa.free(@field(self, name));
+        self.* = .{};
+    }
+
+    fn at(self: *const Scratch, place: usize) RowScratch {
+        const probs = self.heads * self.picks;
+        const parts = most_spans * self.heads * self.head_dim;
+        const tops = most_spans * 2 * self.heads;
+        return .{
+            .scores = self.scores[place * self.window ..][0..self.window],
+            .order = self.order[place * self.window ..][0..self.window],
+            .chosen = self.chosen[place * self.picks ..][0..self.picks],
+            .probs = self.probs[place * probs ..][0..probs],
+            .parts = self.parts[place * parts ..][0..parts],
+            .tops = self.tops[place * tops ..][0..tops],
+        };
+    }
+};
+
+/// The chosen positions come in up to this many spans, each with a sum of its own. The sums are then
+/// added in order, so the result does not depend on how workers share the spans.
+const most_spans = 16;
+
+/// The positions of each span when there are `n`, whole tiles.
+fn spanOf(n: usize) usize {
+    return std.mem.alignForward(usize, @max(1, (n + most_spans - 1) / most_spans), AttendJob.tile);
+}
+
+fn spansOf(n: usize) usize {
+    return (n + spanOf(n) - 1) / spanOf(n);
 }
 
 /// Scratch for the rows of one call, a set for each worker, so the memory does not grow with
 /// the number of chats.
 pub const Rows = struct {
     gpa: std.mem.Allocator,
-    window: usize = 0,
     slots: usize = 0,
-    heads: usize = 0,
+    /// The rows that a worker has room for.
+    sets: usize = 1,
     topk: usize = 0,
-    scores: []f32 = &.{},
-    order: []u32 = &.{},
-    chosen: []u32 = &.{},
-    probs: []f32 = &.{},
+    held: Scratch = .{},
 
     /// Makes room for rows that see up to `window` positions, on up to `slots` workers.
     pub fn reserve(self: *Rows, d: Dims, window: usize, slots: usize) Error!void {
-        const new_window = @max(self.window, window);
+        const h = &self.held;
+        const new_window = @max(h.window, window);
         const new_slots = @max(self.slots, @max(1, @min(slots, max_run)));
-        const new_heads = @max(self.heads, d.heads);
+        const new_heads = @max(h.heads, d.heads);
+        const new_dim = @max(h.head_dim, d.head_dim);
         const new_topk = @max(self.topk, d.topk);
-        if (new_window == self.window and new_slots == self.slots and new_heads == self.heads and new_topk == self.topk) return;
-        const picks = @min(new_topk, new_window);
-        const wide = std.math.mul(usize, new_slots, new_window) catch return error.Malformed;
-        const scores = try self.gpa.alloc(f32, wide);
-        errdefer self.gpa.free(scores);
-        const order = try self.gpa.alloc(u32, wide);
-        errdefer self.gpa.free(order);
-        const chosen = try self.gpa.alloc(u32, new_slots * picks);
-        errdefer self.gpa.free(chosen);
-        const probs = try self.gpa.alloc(f32, new_slots * new_heads * picks);
-        self.release();
-        self.* = .{
-            .gpa = self.gpa,
-            .window = new_window,
-            .slots = new_slots,
-            .heads = new_heads,
-            .topk = new_topk,
-            .scores = scores,
-            .order = order,
-            .chosen = chosen,
-            .probs = probs,
-        };
+        if (new_window == h.window and new_slots == self.slots and new_heads == h.heads and new_dim == h.head_dim and new_topk == self.topk) return;
+        const next: Scratch = try .alloc(self.gpa, new_slots * self.sets, new_window, new_topk, new_heads, new_dim);
+        h.free(self.gpa);
+        self.held = next;
+        self.slots = new_slots;
+        self.topk = new_topk;
     }
 
     fn release(self: *Rows) void {
-        if (self.scores.len > 0) self.gpa.free(self.scores);
-        if (self.order.len > 0) self.gpa.free(self.order);
-        if (self.chosen.len > 0) self.gpa.free(self.chosen);
-        if (self.probs.len > 0) self.gpa.free(self.probs);
+        self.held.free(self.gpa);
     }
 
-    fn at(self: *const Rows, slot: usize) RowScratch {
-        const picks = @min(self.topk, self.window);
-        const per_probs = self.heads * picks;
-        return .{
-            .scores = self.scores[slot * self.window ..][0..self.window],
-            .order = self.order[slot * self.window ..][0..self.window],
-            .chosen = self.chosen[slot * picks ..][0..picks],
-            .probs = self.probs[slot * per_probs ..][0..per_probs],
-        };
+    /// The room of row `set` of a worker.
+    fn at(self: *const Rows, slot: usize, set: usize) RowScratch {
+        std.debug.assert(set < self.sets);
+        return self.held.at(slot * self.sets + set);
     }
 };
 
@@ -343,19 +366,19 @@ pub fn appendBatch(
     const d = state.dims;
     const n = xs.len;
     std.debug.assert(start == state.kv.len);
-    if (n > max_run or n > batch.k.len) return error.Malformed;
+    if (n > max_block or n > batch.k.len) return error.Malformed;
     if (start + n > state.kv.max_seq) return error.Full;
 
     const ind = w.indexer;
     const targets = [_][][]f32{ batch.ik_raw, batch.k, batch.v };
     const tensors = [_]augur_weights.Tensor{ ind.wk, w.wk, w.wv };
-    var views: [3][max_run][]f32 = undefined;
+    var views: [3][max_block][]f32 = undefined;
     var items: [3]gemv.BatchProjection = undefined;
     for (&items, &views, targets, tensors) |*item, *column, target, tensor| {
         for (column[0..n], target[0..n]) |*view, row| view.* = row;
         item.* = .{ .outs = column[0..n], .tensor = tensor, .xs = xs };
     }
-    try gemv.projectBatchMany(exec, &items, scratch);
+    try gemv.projectBlocks(exec, &items, scratch);
     for (0..n) |t| {
         ops.layerNorm(state.ik[(start + t) * d.index_dim ..][0..d.index_dim], batch.ik_raw[t], ind.k_norm_weight, ind.k_norm_bias, d.index_eps);
         try state.kv.append(batch.k[t], batch.v[t]);
@@ -389,16 +412,16 @@ pub const Batch = struct {
         if (width == 0) return error.Malformed;
         const q_len = @as(usize, dims.heads) * dims.head_dim;
         const iq_len = @as(usize, dims.index_heads) * dims.index_dim;
-        var self: Batch = std.mem.zeroInit(Batch, .{ .rows_scratch = Rows{ .gpa = gpa } });
+        var self: Batch = std.mem.zeroInit(Batch, .{ .rows_scratch = Rows{ .gpa = gpa, .sets = @min(width, group_rows) } });
         errdefer self.free(gpa);
-        self.qin = try rows(gpa, width, dims.dim);
-        self.iq = try rows(gpa, width, iq_len);
-        self.iw = try rows(gpa, width, dims.index_heads);
-        self.ik_raw = try rows(gpa, width, dims.index_dim);
-        self.q = try rows(gpa, width, q_len);
-        self.k = try rows(gpa, width, dims.head_dim);
-        self.v = try rows(gpa, width, dims.head_dim);
-        self.attn = try rows(gpa, width, q_len);
+        self.qin = try packed_rows.alloc(f32, gpa, width, dims.dim);
+        self.iq = try packed_rows.alloc(f32, gpa, width, iq_len);
+        self.iw = try packed_rows.alloc(f32, gpa, width, dims.index_heads);
+        self.ik_raw = try packed_rows.alloc(f32, gpa, width, dims.index_dim);
+        self.q = try packed_rows.alloc(f32, gpa, width, q_len);
+        self.k = try packed_rows.alloc(f32, gpa, width, dims.head_dim);
+        self.v = try packed_rows.alloc(f32, gpa, width, dims.head_dim);
+        self.attn = try packed_rows.alloc(f32, gpa, width, q_len);
         self.out_views = try gpa.alloc([]f32, width);
         self.in_views = try gpa.alloc([]const f32, width);
         return self;
@@ -413,26 +436,8 @@ pub const Batch = struct {
         self.rows_scratch.release();
         if (self.in_views.len > 0) gpa.free(self.in_views);
         if (self.out_views.len > 0) gpa.free(self.out_views);
-        inline for (.{ "attn", "v", "k", "q", "ik_raw", "iw", "iq", "qin" }) |name| freeRows(gpa, @field(self, name));
+        inline for (.{ "attn", "v", "k", "q", "ik_raw", "iw", "iq", "qin" }) |name| packed_rows.free(f32, gpa, @field(self, name));
         self.* = undefined;
-    }
-
-    fn rows(gpa: std.mem.Allocator, count: usize, len: usize) Error![][]f32 {
-        const out = try gpa.alloc([]f32, count);
-        errdefer gpa.free(out);
-        var made: usize = 0;
-        errdefer for (out[0..made]) |row| gpa.free(row);
-        for (out) |*row| {
-            row.* = try gpa.alloc(f32, len);
-            made += 1;
-        }
-        return out;
-    }
-
-    fn freeRows(gpa: std.mem.Allocator, out: [][]f32) void {
-        if (out.len == 0) return;
-        for (out) |row| gpa.free(row);
-        gpa.free(out);
     }
 };
 
@@ -449,43 +454,21 @@ pub fn stepBatch(
     start: usize,
     outs: []const []f32,
 ) Error!void {
-    const d = state.dims;
-    const n = xs.len;
-    std.debug.assert(outs.len == n and n <= batch.qin.len);
     std.debug.assert(start == state.kv.len);
-    if (start + n > state.kv.max_seq) return error.Full;
-
-    const ind = w.indexer;
-    for (xs, batch.qin[0..n]) |x, qin| {
-        std.debug.assert(x.len == d.dim);
-        ops.layerNorm(qin, x, ind.q_input_norm_weight, ind.q_input_norm_bias, d.index_eps);
-    }
-    if (n > max_run) return error.Malformed;
-    for (batch.in_views[0..n], batch.qin[0..n]) |*view, row| view.* = row;
-    const targets = [_][][]f32{ batch.iq, batch.ik_raw, batch.iw, batch.q, batch.k, batch.v };
-    const tensors = [_]augur_weights.Tensor{ ind.wq_b, ind.wk, ind.weights_proj, w.wq, w.wk, w.wv };
-    var views: [6][max_run][]f32 = undefined;
-    var items: [6]gemv.BatchProjection = undefined;
-    for (&items, &views, targets, tensors, 0..) |*item, *column, target, tensor, i| {
-        for (column[0..n], target[0..n]) |*view, row| view.* = row;
-        item.* = .{ .outs = column[0..n], .tensor = tensor, .xs = if (i == 0) batch.in_views[0..n] else xs };
-    }
-    try gemv.projectBatchMany(exec, &items, scratch);
-
-    var same: [max_run]*State = @splat(state);
-    try attendRows(exec, same[0..n], &.{.{ .first = 0, .last = n }}, batch, w);
-    for (batch.in_views[0..n], batch.attn[0..n]) |*view, row| view.* = row;
-    try gemv.projectBatchMany(exec, &.{.{ .outs = outs, .tensor = w.wo, .xs = batch.in_views[0..n] }}, scratch);
+    if (xs.len > max_run) return error.Malformed;
+    const same: [max_run]*State = @splat(state);
+    return stepRows(exec, same[0..xs.len], batch, scratch, w, xs, outs);
 }
 
 const Attend = struct {
-    exec: *const Context,
     states: []const *State,
     batch: *Batch,
     /// Positions that each row may see.
-    seen: [max_run]usize,
+    seen: [max_block]usize,
     /// The row that ends the run of its state.
-    ends_run: [max_run]bool,
+    ends_run: [max_block]bool,
+    /// The rows that go through the cache together, in a call with many rows.
+    groups: []const gdp.Run = &.{},
 
     fn rowInput(self: *const Attend, t: usize) RowInput {
         const b = self.batch;
@@ -515,17 +498,138 @@ const Attend = struct {
         @memcpy(state.attn, b.attn[t]);
     }
 
-    fn range(ctx: *anyopaque, first: usize, last: usize, slot: usize) void {
-        const self: *Attend = @ptrCast(@alignCast(ctx));
-        for (first..last) |t| self.one(t, slot);
+    fn job(self: *const Attend, t: usize, slot: usize, set: usize) AttendJob {
+        return .init(self.states[t].dims, self.rowInput(t), self.batch.rows_scratch.at(slot, set), self.batch.attn[t]);
     }
 
-    fn one(self: *Attend, t: usize, slot: usize) void {
-        const state = self.states[t];
-        // A call from a worker runs inline, so rows go beside each other when there are many
-        // and one row alone splits its heads.
-        const sel = attendRow(self.exec, state.slots, state.dims, self.rowInput(t), self.batch.rows_scratch.at(slot), self.batch.attn[t]);
-        self.finish(t, sel);
+    /// Takes the rows `g` of one chat through the cache. With `exec` the pool shares the work of these few
+    /// rows, and without it this worker does all of it.
+    fn together(self: *const Attend, exec: ?*const Context, g: gdp.Run, slot: usize) void {
+        var held: [group_rows]AttendJob = undefined;
+        const jobs = held[0 .. g.last - g.first];
+        for (jobs, g.first.., 0..) |*to, t, set| to.* = self.job(t, slot, set);
+        if (exec) |e| attendFew(e, e.workers(), jobs) else attendAlone(jobs);
+        for (jobs, g.first..) |*done, t| self.finish(t, done.sel);
+    }
+
+    fn range(ctx: *anyopaque, first: usize, last: usize, slot: usize) void {
+        const self: *const Attend = @ptrCast(@alignCast(ctx));
+        for (self.groups[first..last]) |g| self.together(null, g, slot);
+    }
+};
+
+/// Calls `work` for the chosen positions of each job that are in a tile, tile after tile, so that the jobs
+/// share each key and value that comes from memory.
+fn eachTile(jobs: []const AttendJob, comptime work: fn (*const AttendJob, usize, usize) void) void {
+    var most: usize = 0;
+    for (jobs) |*job| most = @max(most, job.seen());
+    var next: [group_rows]usize = @splat(0);
+    var end: usize = 0;
+    while (end < most) {
+        end += AttendJob.tile;
+        for (jobs, next[0..jobs.len]) |*job, *from| {
+            var to = from.*;
+            while (to < job.sel.len and job.sel[to] < end) to += 1;
+            if (to != from.*) work(job, from.*, to);
+            from.* = to;
+        }
+    }
+}
+
+/// Selects and attends rows of one chat on the calling worker.
+fn attendAlone(jobs: []AttendJob) void {
+    var most: usize = 0;
+    for (jobs) |*job| if (job.selects()) {
+        most = @max(most, job.seen());
+    };
+    var at: usize = 0;
+    while (at < most) : (at += score_tile) for (jobs) |*job| if (job.selects()) job.index(at, at + score_tile);
+    for (jobs) |*job| {
+        job.select();
+        job.folds = true;
+    }
+    eachTile(jobs, AttendJob.score);
+    for (jobs) |*job| {
+        for (0..spansOf(job.sel.len)) |k| job.top(k);
+        for (0..spansOf(job.sel.len)) |k| job.weigh(k);
+    }
+    eachTile(jobs, AttendJob.add);
+    for (jobs) |*job| for (0..job.dims.heads) |h| job.join(h);
+}
+
+/// `attendAlone` with the work shared by position, so each key and value goes to one worker only.
+fn attendFew(exec: *const Context, ways: usize, jobs: []AttendJob) void {
+    const d = jobs[0].dims;
+    var positions: usize = 0;
+    var products: usize = 0;
+    for (jobs) |*job| {
+        if (job.selects()) positions = @max(positions, job.seen());
+        products += @min(job.seen(), d.topk) * d.heads * d.head_dim * 2;
+    }
+    if (products < parallel_floor) return attendAlone(jobs);
+    var shared: Shared = .{ .jobs = jobs };
+    if (positions != 0) exec.run((positions + score_tile - 1) / score_tile, ways, &shared, Shared.index);
+    exec.run(jobs.len, ways, &shared, Shared.select);
+    var spans: usize = 0;
+    for (jobs) |*job| spans = @max(spans, spansOf(job.sel.len));
+    exec.run(spans, ways, &shared, Shared.score);
+    exec.run(spans, ways, &shared, Shared.add);
+    exec.run(jobs.len * d.heads, ways, &shared, Shared.join);
+}
+
+const score_tile = 32;
+
+/// The steps of `attendFew`. Each one waits for the step before.
+const Shared = struct {
+    jobs: []AttendJob,
+
+    fn of(ctx: *anyopaque) []AttendJob {
+        const self: *const Shared = @ptrCast(@alignCast(ctx));
+        return self.jobs;
+    }
+
+    fn index(ctx: *anyopaque, first: usize, last: usize, _: usize) void {
+        for (first..last) |i| for (of(ctx)) |*job| if (job.selects()) job.index(i * score_tile, (i + 1) * score_tile);
+    }
+
+    fn select(ctx: *anyopaque, first: usize, last: usize, _: usize) void {
+        for (of(ctx)[first..last]) |*job| job.select();
+    }
+
+    fn score(ctx: *anyopaque, first: usize, last: usize, _: usize) void {
+        for (first..last) |k| {
+            eachPiece(of(ctx), k, AttendJob.score);
+            for (of(ctx)) |*job| if (k < spansOf(job.sel.len)) job.top(k);
+        }
+    }
+
+    fn add(ctx: *anyopaque, first: usize, last: usize, _: usize) void {
+        for (first..last) |k| {
+            for (of(ctx)) |*job| if (k < spansOf(job.sel.len)) job.weigh(k);
+            eachPiece(of(ctx), k, AttendJob.add);
+        }
+    }
+
+    fn join(ctx: *anyopaque, first: usize, last: usize, _: usize) void {
+        const jobs = of(ctx);
+        const heads = jobs[0].dims.heads;
+        for (first..last) |i| jobs[i / heads].join(i % heads);
+    }
+
+    /// Calls `work` for the tiles of span `k` of each job.
+    fn eachPiece(jobs: []const AttendJob, k: usize, comptime work: fn (*const AttendJob, usize, usize) void) void {
+        var from: usize = 0;
+        var left = true;
+        while (left) : (from += AttendJob.tile) {
+            left = false;
+            for (jobs) |*job| {
+                const own = spanOf(job.sel.len);
+                const at = k * own + from;
+                if (from >= own or at >= job.sel.len) continue;
+                work(job, at, @min(at + AttendJob.tile, job.sel.len));
+                left = true;
+            }
+        }
     }
 };
 
@@ -540,11 +644,13 @@ fn attendRows(exec: *const Context, states: []const *State, runs: []const gdp.Ru
     for (runs) |run| {
         const kv = states[run.first].kv;
         if (kv.len + (run.last - run.first) > kv.max_seq) return error.Full;
-        window = @max(window, kv.len + (run.last - run.first));
+        // The room is for the longest text that the chat can hold. With the length of today every pass
+        // of a growing text would allocate all of it again.
+        window = @max(window, kv.max_seq);
     }
     try batch.rows_scratch.reserve(d, window, exec.workers());
 
-    var work: Attend = .{ .exec = exec, .states = states, .batch = batch, .seen = undefined, .ends_run = @splat(false) };
+    var work: Attend = .{ .states = states, .batch = batch, .seen = undefined, .ends_run = @splat(false) };
     for (runs) |run| work.ends_run[run.last - 1] = true;
     for (states, 0..) |state, t| {
         const at = state.kv.len;
@@ -553,13 +659,39 @@ fn attendRows(exec: *const Context, states: []const *State, runs: []const gdp.Ru
         work.seen[t] = at + 1;
     }
 
+    // With many rows each worker takes some of them through the cache. With few rows the workers share
+    // them.
+    const sets = batch.rows_scratch.sets;
     const slots = @min(batch.rows_scratch.slots, exec.workers());
-    if (n >= 2 and n * rows_beside >= slots) {
-        exec.run(n, @min(n, slots), &work, Attend.range);
-    } else {
-        for (0..n) |t| work.one(t, 0);
+    const beside = n >= 2 and n * rows_beside >= slots;
+    const most = if (beside) @min(sets, std.math.divCeil(usize, n, slots) catch unreachable) else sets;
+    var groups: [max_block]gdp.Run = undefined;
+    var count: usize = 0;
+    for (runs) |run| {
+        var at = run.first;
+        while (at < run.last) : (at += most) {
+            groups[count] = .{ .first = at, .last = @min(at + most, run.last) };
+            count += 1;
+        }
     }
+    work.groups = groups[0..count];
+    if (beside) return exec.run(count, slots, &work, Attend.range);
+    for (work.groups) |g| work.together(exec, g, 0);
 }
+
+/// The input of the index queries of each row.
+const QueryNorm = struct {
+    xs: []const []const f32,
+    outs: []const []f32,
+    w: *const SparseWeights,
+    eps: f32,
+
+    fn range(ctx: *anyopaque, first: usize, last: usize, _: usize) void {
+        const self: *const QueryNorm = @ptrCast(@alignCast(ctx));
+        const ind = self.w.indexer;
+        for (self.xs[first..last], self.outs[first..last]) |x, out| ops.layerNorm(out, x, ind.q_input_norm_weight, ind.q_input_norm_bias, self.eps);
+    }
+};
 
 /// `step` for one token in each row, at the end of the cache of its chat. Rows with the same state
 /// are tokens of one chat in order. Every projection matrix is read once for all rows.
@@ -573,35 +705,34 @@ pub fn stepRows(
     outs: []const []f32,
 ) Error!void {
     const n = states.len;
-    if (n == 0 or n > max_run or n > batch.qin.len or xs.len != n or outs.len != n) return error.Malformed;
+    if (n == 0 or n > max_block or n > batch.qin.len or xs.len != n or outs.len != n) return error.Malformed;
     const d = states[0].dims;
     const ind = w.indexer;
-    var held: [max_run]gdp.Run = undefined;
+    var held: [max_block]gdp.Run = undefined;
     const runs = gdp.runsOf(states, &held);
     for (runs) |run| {
         const kv = states[run.first].kv;
         if (kv.len + (run.last - run.first) > kv.max_seq) return error.Full;
     }
-    for (xs, batch.qin[0..n], batch.in_views[0..n]) |x, qin, *view| {
-        ops.layerNorm(qin, x, ind.q_input_norm_weight, ind.q_input_norm_bias, d.index_eps);
-        view.* = qin;
-    }
+    var norm: QueryNorm = .{ .xs = xs, .outs = batch.qin[0..n], .w = w, .eps = d.index_eps };
+    exec.run(n, n, &norm, QueryNorm.range);
+    for (batch.qin[0..n], batch.in_views[0..n]) |qin, *view| view.* = qin;
     const targets = [_][][]f32{ batch.iq, batch.ik_raw, batch.iw, batch.q, batch.k, batch.v };
     const tensors = [_]augur_weights.Tensor{ ind.wq_b, ind.wk, ind.weights_proj, w.wq, w.wk, w.wv };
-    var views: [6][max_run][]f32 = undefined;
+    var views: [6][max_block][]f32 = undefined;
     var items: [6]gemv.BatchProjection = undefined;
     for (&items, &views, targets, tensors, 0..) |*item, *column, target, tensor, i| {
         for (column[0..n], target[0..n]) |*view, row| view.* = row;
         item.* = .{ .outs = column[0..n], .tensor = tensor, .xs = if (i == 0) batch.in_views[0..n] else xs };
     }
-    try gemv.projectBatchMany(exec, &items, scratch);
+    try gemv.projectBlocks(exec, &items, scratch);
 
     const at = @import("profile.zig").now();
     try attendRows(exec, states, runs, batch, w);
     batch.attend_ns += @import("profile.zig").now() - at;
 
     for (batch.in_views[0..n], batch.attn[0..n]) |*view, row| view.* = row;
-    try gemv.projectBatchMany(exec, &.{.{ .outs = outs, .tensor = w.wo, .xs = batch.in_views[0..n] }}, scratch);
+    try gemv.projectBlocks(exec, &.{.{ .outs = outs, .tensor = w.wo, .xs = batch.in_views[0..n] }}, scratch);
 }
 
 /// Runs `step` for `n` consecutive tokens starting at `start`. `out` is `[n, dim]`.
@@ -629,7 +760,11 @@ const ScoreJob = struct {
         for (first..last) |s| {
             const key = self.ik[s * d.index_dim ..][0..d.index_dim];
             var total: f32 = 0;
-            for (0..d.index_heads) |h| {
+            if (d.index_heads == 4) {
+                var heads: [4][]const f32 = undefined;
+                for (&heads, 0..) |*row, h| row.* = self.iq[h * d.index_dim ..][0..d.index_dim];
+                for (dot4(key, heads), self.iw[0..4]) |v, weight| total += weight * scale * @max(v, 0);
+            } else for (0..d.index_heads) |h| {
                 const dot_value = dot(self.iq[h * d.index_dim ..][0..d.index_dim], key);
                 total += self.iw[h] * scale * @max(dot_value, 0);
             }
@@ -703,14 +838,44 @@ pub fn selectTopK(scores: []const f32, k: usize, order: []u32, out: []u32) []con
     return out[0..k];
 }
 
+/// The attention of one row: its inputs, its scratch and, after `select`, the positions it attends to.
 const AttendJob = struct {
     dims: Dims,
-    q: []const f32,
-    keys: []const f32,
-    values: []const f32,
+    input: RowInput,
+    own: RowScratch,
     sel: []const u32,
-    probs: []f32,
     out: []f32,
+    /// One worker adds all spans in order, so `add` puts each span in `out` when it is complete and the
+    /// spans share one place.
+    folds: bool = false,
+
+    /// Positions that all heads work on before the next ones. Their keys fit in the first cache.
+    const tile = 16;
+
+    fn init(d: Dims, input: RowInput, own: RowScratch, out: []f32) AttendJob {
+        return .{ .dims = d, .input = input, .own = own, .sel = &.{}, .out = out };
+    }
+
+    /// The positions that the row may see.
+    fn seen(self: *const AttendJob) usize {
+        return self.input.ik.len / self.dims.index_dim;
+    }
+
+    /// Whether the row sees more positions than it attends to, so that it needs their scores.
+    fn selects(self: *const AttendJob) bool {
+        return self.seen() > self.dims.topk;
+    }
+
+    fn index(self: *const AttendJob, first: usize, last: usize) void {
+        const n = self.seen();
+        var job: ScoreJob = .{ .dims = self.dims, .iq = self.input.iq, .iw = self.input.iw, .ik = self.input.ik, .scores = self.own.scores[0..n] };
+        if (first < n) ScoreJob.run(&job, first, @min(last, n), 0);
+    }
+
+    fn select(self: *AttendJob) void {
+        const n = self.seen();
+        self.sel = selectTopK(self.own.scores[0..n], self.dims.topk, self.own.order[0..n], self.own.chosen);
+    }
 
     /// `out += probs[i] * values[some[i]]`. A lane stays in its register for all rows of the block.
     fn addValues(self: *const AttendJob, out: []f32, some: []const u32, probs: []const f32) void {
@@ -721,84 +886,122 @@ const AttendJob = struct {
             var sums: [4]Vec = undefined;
             inline for (&sums, 0..) |*sum, k| sum.* = out[i + k * lanes ..][0..lanes].*;
             for (some, probs) |s, p| {
-                const row = self.values[@as(usize, s) * hd + i ..][0 .. 4 * lanes];
+                const row = self.input.values[@as(usize, s) * hd + i ..][0 .. 4 * lanes];
                 inline for (&sums, 0..) |*sum, k| sum.* = @mulAdd(Vec, @splat(p), row[k * lanes ..][0..lanes].*, sum.*);
             }
             inline for (sums, 0..) |sum, k| out[i + k * lanes ..][0..lanes].* = sum;
         }
         while (i + lanes <= hd) : (i += lanes) {
             var sum: Vec = out[i..][0..lanes].*;
-            for (some, probs) |s, p| sum = @mulAdd(Vec, @splat(p), self.values[@as(usize, s) * hd + i ..][0..lanes].*, sum);
+            for (some, probs) |s, p| sum = @mulAdd(Vec, @splat(p), self.input.values[@as(usize, s) * hd + i ..][0..lanes].*, sum);
             out[i..][0..lanes].* = sum;
         }
         while (i < hd) : (i += 1) for (some, probs) |s, p| {
-            out[i] += p * self.values[@as(usize, s) * hd + i];
+            out[i] += p * self.input.values[@as(usize, s) * hd + i];
         };
     }
 
-    /// Positions that all heads of a range work on before the next ones. Their keys fit in the first
-    /// cache, so each key and value comes from memory once and not once for each head.
-    const block = 16;
-
-    fn run(ctx: *anyopaque, first: usize, last: usize, slot: usize) void {
-        _ = slot;
-        const self: *const AttendJob = @ptrCast(@alignCast(ctx));
+    /// The products of the queries with the keys of the chosen positions `from` to `to`.
+    fn score(self: *const AttendJob, from: usize, to: usize) void {
         const hd: usize = self.dims.head_dim;
         const n = self.sel.len;
         const scale = self.dims.attendScale();
-        var at: usize = 0;
-        while (at < n) : (at += block) {
-            const some = self.sel[at..@min(at + block, n)];
-            for (first..last) |h| {
-                const qh = self.q[h * hd ..][0..hd];
-                const probs = self.probs[h * n + at ..][0..some.len];
-                var i: usize = 0;
-                while (i + 4 <= some.len) : (i += 4) {
-                    var rows: [4][]const f32 = undefined;
-                    for (&rows, some[i..][0..4]) |*row, s| row.* = self.keys[@as(usize, s) * hd ..][0..hd];
-                    for (probs[i..][0..4], dot4(qh, rows)) |*p, v| p.* = v * scale;
-                }
-                while (i < some.len) : (i += 1) probs[i] = dot(qh, self.keys[@as(usize, some[i]) * hd ..][0..hd]) * scale;
+        const some = self.sel[from..to];
+        const keys = self.input.keys;
+        for (0..self.dims.heads) |h| {
+            const qh = self.input.q[h * hd ..][0..hd];
+            const probs = self.own.probs[h * n + from ..][0..some.len];
+            var i: usize = 0;
+            while (i + 4 <= some.len) : (i += 4) {
+                var rows: [4][]const f32 = undefined;
+                for (&rows, some[i..][0..4]) |*row, s| row.* = keys[@as(usize, s) * hd ..][0..hd];
+                for (probs[i..][0..4], dot4(qh, rows)) |*p, v| p.* = v * scale;
             }
-        }
-        for (first..last) |h| {
-            const probs = self.probs[h * n ..][0..n];
-            var peak: f32 = -std.math.inf(f32);
-            for (probs) |p| peak = @max(peak, p);
-            expRow(probs, peak);
-            @memset(self.out[h * hd ..][0..hd], 0);
-        }
-        at = 0;
-        while (at < n) : (at += block) {
-            const some = self.sel[at..@min(at + block, n)];
-            for (first..last) |h| {
-                const oh = self.out[h * hd ..][0..hd];
-                self.addValues(oh, some, self.probs[h * n + at ..][0..some.len]);
-            }
-        }
-        for (first..last) |h| {
-            var total: f32 = 0;
-            for (self.probs[h * n ..][0..n]) |p| total += p;
-            const inv = 1.0 / total;
-            for (self.out[h * hd ..][0..hd]) |*o| o.* *= inv;
+            while (i < some.len) : (i += 1) probs[i] = dot(qh, keys[@as(usize, some[i]) * hd ..][0..hd]) * scale;
         }
     }
-};
 
-fn attend(exec: *const Context, ways: usize, d: Dims, input: RowInput, sel: []const u32, probs: []f32, out: []f32) void {
-    var job = AttendJob{
-        .dims = d,
-        .q = input.q,
-        .keys = input.keys,
-        .values = input.values,
-        .sel = sel,
-        .probs = probs,
-        .out = out,
-    };
-    const work = sel.len * d.heads * d.head_dim * 2;
-    if (work < parallel_floor) return AttendJob.run(&job, 0, d.heads, 0);
-    exec.run(d.heads, @min(ways, d.heads), &job, AttendJob.run);
-}
+    fn probsOf(self: *const AttendJob, k: usize, h: usize) []f32 {
+        const n = self.sel.len;
+        return self.own.probs[h * n ..][0..n][k * spanOf(n) .. @min((k + 1) * spanOf(n), n)];
+    }
+
+    /// The highest products and the sums of the weights of span `k`, one for each head.
+    fn topsOf(self: *const AttendJob, k: usize) [2][]f32 {
+        const heads: usize = self.dims.heads;
+        const own = self.own.tops[k * 2 * heads ..][0 .. 2 * heads];
+        return .{ own[0..heads], own[heads..] };
+    }
+
+    fn partOf(self: *const AttendJob, k: usize, h: usize) []f32 {
+        const hd: usize = self.dims.head_dim;
+        const place = if (self.folds) 0 else k;
+        return self.own.parts[(place * self.dims.heads + h) * hd ..][0..hd];
+    }
+
+    /// Finds the highest product of each head in span `k`.
+    fn top(self: *const AttendJob, k: usize) void {
+        for (self.topsOf(k)[0], 0..) |*to, h| {
+            var peak: f32 = -std.math.inf(f32);
+            for (self.probsOf(k, h)) |p| peak = @max(peak, p);
+            to.* = peak;
+        }
+    }
+
+    /// Turns the products of span `k` into weights, which have no common factor yet, and adds them. It needs
+    /// `top` of every span.
+    fn weigh(self: *const AttendJob, k: usize) void {
+        for (self.topsOf(k)[1], 0..) |*total, h| {
+            var peak: f32 = -std.math.inf(f32);
+            for (0..spansOf(self.sel.len)) |other| peak = @max(peak, self.topsOf(other)[0][h]);
+            const probs = self.probsOf(k, h);
+            expRow(probs, peak);
+            total.* = 0;
+            for (probs) |p| total.* += p;
+            if (k == 0 or !self.folds) @memset(self.partOf(k, h), 0);
+        }
+        if (k == 0) @memset(self.out, 0);
+    }
+
+    /// Adds the values of the chosen positions `from` to `to` to the sums of their spans.
+    fn add(self: *const AttendJob, from: usize, to: usize) void {
+        const n = self.sel.len;
+        const span = spanOf(n);
+        var at = from;
+        while (at < to) {
+            const k = at / span;
+            const end = @min(to, (k + 1) * span);
+            const done = self.folds and (end == (k + 1) * span or end == n);
+            for (0..self.dims.heads) |h| {
+                const part = self.partOf(k, h);
+                self.addValues(part, self.sel[at..end], self.own.probs[h * n + at ..][0 .. end - at]);
+                if (done) {
+                    self.fold(k, h);
+                    @memset(part, 0);
+                }
+            }
+            at = end;
+        }
+    }
+
+    fn fold(self: *const AttendJob, k: usize, h: usize) void {
+        const hd: usize = self.dims.head_dim;
+        for (self.out[h * hd ..][0..hd], self.partOf(k, h)) |*o, v| o.* += v;
+    }
+
+    /// Adds the spans of head `h` that are left and divides by the sum of the weights.
+    fn join(self: *const AttendJob, h: usize) void {
+        const hd: usize = self.dims.head_dim;
+        const out = self.out[h * hd ..][0..hd];
+        var total: f32 = 0;
+        for (0..spansOf(self.sel.len)) |k| {
+            if (!self.folds) self.fold(k, h);
+            total += self.topsOf(k)[1][h];
+        }
+        const inv = 1.0 / total;
+        for (out) |*o| o.* *= inv;
+    }
+};
 
 /// `exp(row[i] - peak)`, with a largest relative error of about 1.2e-7.
 fn expRow(row: []f32, peak: f32) void {

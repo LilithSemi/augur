@@ -110,24 +110,24 @@ pub const Speculator = struct {
         return state.logits;
     }
 
-    /// `prefill` with rows of the batch, which gives the same head cache. It reads a group of
-    /// tokens at a time and stores the head entries of the group from the readout rows.
+    /// `prefill` with rows of the batch, which gives the same head cache. It also takes a text that goes
+    /// on, and then it first stores the entry of the last position, which waits for the first token. The
+    /// batch reads a block of tokens at a time and gives the readout of each to the head.
     pub fn prefillRows(self: *Speculator, state: *nemo.State, model: *const loader.NemoModel, ids: []const u32) Error![]const f32 {
         if (ids.len == 0) return error.Malformed;
         const batch = self.batch;
-        const most = @min(batch.width, nemo_batch.max_chats);
-        const states: [nemo_batch.max_chats]*nemo.State = @splat(state);
         var at: usize = 0;
         while (at < ids.len) {
-            const n = @min(most, ids.len - at);
-            const last = at + n == ids.len;
-            var wanted: [nemo_batch.max_chats]bool = @splat(false);
-            wanted[n - 1] = last;
-            try nemo_batch.forwardRows(batch, states[0..n], model, ids[at..][0..n], wanted[0..n]);
-            // The entry of a position waits for the token that follows it.
-            const held = if (last) n - 1 else n;
-            try self.head.rememberRows(model, batch, ids[at + 1 ..][0..held], batch.hidden_in[0..held]);
-            if (last) @memcpy(self.hidden, batch.hidden[n - 1]);
+            const before = @intFromBool(state.pos > 0);
+            const n = try nemo_batch.readPart(batch, state, model, ids, at);
+            var clock = now();
+            // An entry waits for the token that follows its position.
+            var hiddens: [nemo_batch.max_block + 1][]const f32 = undefined;
+            hiddens[0] = self.hidden;
+            @memcpy(hiddens[1..][0..n], batch.hidden_in[0..n]);
+            try self.head.rememberRows(model, batch, ids[at + 1 - before ..][0 .. n - 1 + before], hiddens[1 - before .. n]);
+            @memcpy(self.hidden, batch.hidden[n - 1]);
+            batch.lap(.draft, &clock);
             at += n;
         }
         return state.logits;
@@ -160,6 +160,8 @@ pub const Speculator = struct {
         // Only the first entry comes from the true hidden state of the main model.
         if (trust.made > 0) self.head.truncate(base + 1) else try self.head.remember(model, owed, self.hidden);
         const k = trust.count;
+        var clock = t0;
+        self.batch.lap(.draft, &clock);
         const t1 = now();
 
         const batch = self.batch;
@@ -169,7 +171,9 @@ pub const Speculator = struct {
         ask.settle(k, batch.logits[0..k]);
         const m = ask.accepted;
         nemo_batch.keep(batch, state, m + 1);
+        clock = now();
         try self.head.rememberRows(model, batch, ask.out[0..m], batch.hidden_in[0..m]);
+        batch.lap(.draft, &clock);
         @memcpy(self.hidden, batch.hidden[m]);
         trust.finish(m);
         const t3 = now();

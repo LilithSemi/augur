@@ -14,6 +14,7 @@ const vector = @import("../vector.zig");
 const tensix = @import("../tensix.zig");
 const card_hyper = @import("card_hyper.zig");
 const profile = @import("../profile.zig");
+const Groups = @import("../expert_groups.zig").Groups;
 
 const Vec = kernel.Vec;
 const lanes = kernel.lanes;
@@ -427,10 +428,7 @@ pub const Counts = struct { call: usize, experts: u32 = 0, rows: [512]u16 = @spl
 pub const SlabBatch = struct {
     /// `[row][slot]`. The slot after the choices is the shared expert.
     weights: [][]f32,
-    members: []tensix.Member,
-    groups: []tensix.Group,
-    /// Where the members of each expert start.
-    starts: []u32,
+    groups: Groups,
     spent: [@typeInfo(SlabPart).@"enum".field_names.len]u64 = @splat(0),
     calls: usize = 0,
     /// The calls with these numbers leave their counts here.
@@ -441,53 +439,19 @@ pub const SlabBatch = struct {
         const slots = @as(usize, shape.experts.per_token) + 1;
         const weights = try Batch.rows(f32, gpa, width, slots);
         errdefer Batch.freeRows(f32, gpa, weights);
-        const members = try gpa.alloc(tensix.Member, width * slots);
-        errdefer gpa.free(members);
-        const groups = try gpa.alloc(tensix.Group, @as(usize, shape.experts.count) + 1);
-        errdefer gpa.free(groups);
-        return .{ .weights = weights, .members = members, .groups = groups, .starts = try gpa.alloc(u32, groups.len) };
+        return .{ .weights = weights, .groups = try .alloc(gpa, shape.experts.count, shape.experts.per_token, width) };
     }
 
     pub fn free(self: *SlabBatch, gpa: std.mem.Allocator) void {
-        gpa.free(self.starts);
-        gpa.free(self.groups);
-        gpa.free(self.members);
+        self.groups.free(gpa);
         Batch.freeRows(f32, gpa, self.weights);
         self.* = undefined;
     }
 
-    /// The experts that at least one row chose, by number, each with its rows in order, and then the
-    /// shared expert with all rows.
-    fn plan(self: *SlabBatch, choices: []const []const ops.Choice) []const tensix.Group {
-        const experts = self.groups.len - 1;
-        const starts = self.starts;
-        @memset(starts, 0);
-        for (choices) |list| for (list) |c| {
-            starts[c.id + 1] += 1;
-        };
-        var used: usize = 0;
-        for (0..experts) |e| {
-            const count = starts[e + 1];
-            starts[e + 1] += starts[e];
-            if (count == 0) continue;
-            self.groups[used] = .{ .expert = e, .members = self.members[starts[e]..][0..count] };
-            used += 1;
-        }
-        const shared = self.members[starts[experts]..][0..choices.len];
-        for (choices, shared, 0..) |list, *last, t| {
-            for (list, 0..) |c, k| {
-                self.members[starts[c.id]] = .{ .token = @intCast(t), .slot = @intCast(k) };
-                starts[c.id] += 1;
-            }
-            last.* = .{ .token = @intCast(t), .slot = @intCast(list.len) };
-        }
-        self.groups[used] = .{ .expert = experts, .members = shared };
-        return self.groups[0 .. used + 1];
-    }
-
     fn note(self: *SlabBatch, routed: []const tensix.Group) void {
-        for (self.counts) |*c| if (c.call == self.calls and self.groups.len - 1 <= c.rows.len) {
-            c.experts = @intCast(self.groups.len - 1);
+        const experts = self.groups.groups.len - 1;
+        for (self.counts) |*c| if (c.call == self.calls and experts <= c.rows.len) {
+            c.experts = @intCast(experts);
             for (routed) |g| c.rows[g.expert] = @intCast(g.members.len);
         };
         self.calls += 1;
@@ -543,7 +507,7 @@ pub fn stepCards(exec: *const Context, batch: *Batch, slab: *SlabBatch, cards: c
     var work: Choosing = .{ .w = w, .batch = batch, .weights = slab.weights, .cards = cards };
     exec.run(n, n, &work, Choosing.range);
     slab.lap(.choose, &at);
-    const groups = slab.plan(batch.choices[0..n]);
+    const groups = slab.groups.build(batch.choices[0..n], true);
     if (batch.census) |census| census.addGroups(groups, n);
     slab.note(groups[0 .. groups.len - 1]);
     slab.lap(.plan, &at);

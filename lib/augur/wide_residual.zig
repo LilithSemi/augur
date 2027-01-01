@@ -1,5 +1,6 @@
 const std = @import("std");
 const ops = @import("ops.zig");
+const vector = @import("vector.zig");
 
 pub const stream_count = 3;
 pub const max_forget: f32 = 0.1;
@@ -19,7 +20,8 @@ pub fn read(out: []f32, streams: []const f32, read_logit: *const [stream_count]f
     for (out, 0..) |*o, i| {
         o.* = gate[0] * streams[i] + gate[1] * streams[dim + i] + gate[2] * streams[2 * dim + i];
     }
-    ops.rmsNorm(out, out, norm_w, eps);
+    const scale = 1.0 / @sqrt(vector.sumSquares(out) / @as(f32, @floatFromInt(dim)) + eps);
+    for (out, norm_w) |*o, w| o.* = o.* * scale * w;
 }
 
 /// Decays each stream and adds the update scaled by twice its write gate, in place.

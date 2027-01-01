@@ -1,5 +1,6 @@
 const std = @import("std");
 const math = std.math;
+const vector = @import("vector.zig");
 
 pub fn sigmoid(v: f32) f32 {
     return 1.0 / (1.0 + math.exp(-v));
@@ -15,10 +16,17 @@ pub const squared_relu_clamp_scale: f32 = 16.0;
 pub fn reluSquaredClamp(out: []f32, in: []const f32) void {
     std.debug.assert(out.len == in.len);
 
-    for (out, in) |*o, a| {
-        const clamped = @max(squared_relu_clamp_scale * math.tanh(a / squared_relu_clamp_scale), 0.0);
-        o.* = clamped * clamped;
-    }
+    const lanes = vector.lanes;
+    var i: usize = 0;
+    while (i + lanes <= in.len) : (i += lanes) out[i..][0..lanes].* = squaredClamp(in[i..][0..lanes].*);
+    while (i < in.len) : (i += 1) out[i] = squaredClamp(@splat(in[i]))[0];
+}
+
+fn squaredClamp(a: vector.Vec) vector.Vec {
+    const Vec = vector.Vec;
+    const scale: Vec = @splat(squared_relu_clamp_scale);
+    const clamped = @max(scale * vector.tanh(a * @as(Vec, @splat(1 / squared_relu_clamp_scale))), @as(Vec, @splat(0)));
+    return clamped * clamped;
 }
 
 pub fn rmsNorm(out: []f32, x: []const f32, w: []const f32, eps: f32) void {

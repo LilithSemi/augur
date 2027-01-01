@@ -2302,6 +2302,30 @@ pub fn projectBatchMany(exec: *const Context, items: []const BatchProjection, sc
     }
 }
 
+/// `projectBatchMany` for any number of activations. The cards cut them on their own, and every
+/// other path takes as many in one call as `scratch` has room for.
+pub fn projectBlocks(exec: *const Context, items: []const BatchProjection, scratch: BatchScratch) Error!void {
+    if (items.len == 0 or items.len > 6) return error.Malformed;
+    const n = items[0].xs.len;
+    const most = scratch.quant.len;
+    if (n <= most) return projectBatchMany(exec, items, scratch);
+    if (exec.tensix) |card| {
+        for (items) |item| {
+            if (!card.projectable(item.tensor)) break;
+        } else return projectBatchMany(exec, items, scratch);
+    }
+    var at: usize = 0;
+    while (at < n) : (at += most) {
+        const m = @min(most, n - at);
+        var part: [6]BatchProjection = undefined;
+        for (items, part[0..items.len]) |item, *to| {
+            if (item.xs.len != n or item.outs.len != n) return error.Malformed;
+            to.* = .{ .outs = item.outs[at..][0..m], .tensor = item.tensor, .xs = item.xs[at..][0..m] };
+        }
+        try projectBatchMany(exec, part[0..items.len], scratch);
+    }
+}
+
 /// One i-quant row unpacked to int8 values and one scale per block of thirty two, which is
 /// exactly what the fused kernels build on their way through a row.
 ///

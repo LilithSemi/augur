@@ -134,6 +134,160 @@ test "prompts of any length give the bits of single tokens" {
     }
 }
 
+test "blocks of any length and from any position give the bits of single tokens" {
+    const tp = try base.TestPool.start();
+    defer tp.stop();
+    const tiny = try base.Tiny.create(gpa, 0x5eed);
+    defer tiny.destroy(gpa);
+    const long = 600;
+    var ids: [long]u32 = undefined;
+    tokens(&ids, 12);
+    var single = try nemo.State.alloc(gpa, &tp.exec, &tiny.model, tiny.config, long);
+    defer single.free();
+    single.expert_provider = tiny.float_experts.provider();
+    var wide = try nemo.State.alloc(gpa, &tp.exec, &tiny.model, tiny.config, long);
+    defer wide.free();
+    wide.expert_provider = tiny.float_experts.provider();
+    var batch = try nemo_batch.Batch.alloc(gpa, &wide, tiny.config, nemo_batch.max_block);
+    defer batch.free();
+
+    // The cuts are where one call ends and the next one goes on.
+    for ([_][]const usize{ &.{}, &.{1}, &.{ 33, 34 }, &.{ 255, 256 }, &.{257}, &.{ 7, 300, 340, 599 } }) |cuts| {
+        single.reset();
+        wide.reset();
+        var at: usize = 0;
+        for (0..cuts.len + 1) |i| {
+            const end = if (i < cuts.len) cuts[i] else long;
+            try nemo_batch.prefill(&batch, &wide, &tiny.model, ids[at..end]);
+            _ = try nemo.prefill(&single, &tiny.model, ids[at..end]);
+            try same(&single, &wide);
+            at = end;
+        }
+    }
+
+    // Drafts after the prompt, of which one stays.
+    single.reset();
+    wide.reset();
+    try nemo_batch.prefill(&batch, &wide, &tiny.model, ids[0..300]);
+    try nemo_batch.forward(&batch, &wide, &tiny.model, ids[300..304]);
+    nemo_batch.keep(&batch, &wide, 2);
+    try nemo_batch.prefill(&batch, &wide, &tiny.model, ids[302..500]);
+    _ = try nemo.prefill(&single, &tiny.model, ids[0..500]);
+    try same(&single, &wide);
+    try testing.expectError(error.Malformed, nemo_batch.forward(&batch, &wide, &tiny.model, ids[0..33]));
+}
+
+test "passes that read and passes that write have their own times" {
+    const tp = try base.TestPool.start();
+    defer tp.stop();
+    const tiny = try base.Tiny.create(gpa, 0x5eed);
+    defer tiny.destroy(gpa);
+    var state = try alloc(tiny, tp);
+    defer state.free();
+    var batch = try nemo_batch.Batch.alloc(gpa, &state, tiny.config, 64);
+    defer batch.free();
+    var ids: [100]u32 = undefined;
+    tokens(&ids, 4);
+    try nemo_batch.prefill(&batch, &state, &tiny.model, ids[0..90]);
+    const one = [_]*nemo.State{&state};
+    for (ids[90..95]) |id| try nemo_batch.forwardChats(&batch, &one, &tiny.model, &.{id});
+    try nemo_batch.forward(&batch, &state, &tiny.model, ids[95..98]);
+    nemo_batch.keep(&batch, &state, 1);
+    for ([_]nemo_batch.Tally{ batch.reading, batch.writing }, [_]u64{ 2, 6 }, [_]u64{ 90, 8 }) |tally, passes, rows| {
+        try testing.expectEqual(passes, tally.passes);
+        try testing.expectEqual(rows, tally.rows);
+        var sum: u64 = 0;
+        for (tally.times.parts) |ns| sum += ns;
+        try testing.expect(sum > 0 and sum <= tally.ns);
+    }
+    for (batch.spent, batch.reading.times.parts, batch.writing.times.parts) |all, a, b| try testing.expectEqual(all, a + b);
+
+    var buffer: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    try batch.writing.print(&w, "writing");
+    try testing.expect(std.mem.startsWith(u8, w.buffered(), "writing: 6 passes with 1.3 rows, "));
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), " (recurrence ") != null);
+    _ = w.consumeAll();
+    try (nemo_batch.Tally{}).print(&w, "nothing");
+    try testing.expectEqual(0, w.buffered().len);
+}
+
+test "a text that grows takes no memory after its first pass" {
+    const tp = try base.TestPool.start();
+    defer tp.stop();
+    const tiny = try base.Tiny.create(gpa, 0x5eed);
+    defer tiny.destroy(gpa);
+    // The rows come from a state with a short window, as they do when a model opens.
+    var shape = try nemo.State.alloc(gpa, &tp.exec, &tiny.model, tiny.config, 2);
+    defer shape.free();
+    var counted = testing.FailingAllocator.init(gpa, .{});
+    var batch = try nemo_batch.Batch.alloc(counted.allocator(), &shape, tiny.config, nemo_batch.max_block);
+    defer batch.free();
+    var ids: [140]u32 = undefined;
+    tokens(&ids, 8);
+    for (0..2) |turn| {
+        var state = try alloc(tiny, tp);
+        defer state.free();
+        try nemo_batch.prefill(&batch, &state, &tiny.model, ids[0..40]);
+        if (turn == 0) try testing.expect(counted.allocations > 0);
+        const before = counted.allocations;
+        try nemo_batch.prefill(&batch, &state, &tiny.model, ids[40..100]);
+        for (ids[100..110]) |id| {
+            const one = [_]*nemo.State{&state};
+            try nemo_batch.forwardChats(&batch, &one, &tiny.model, &.{id});
+        }
+        for (0..10) |i| {
+            try nemo_batch.forward(&batch, &state, &tiny.model, ids[110 + i ..][0..3]);
+            nemo_batch.keep(&batch, &state, 2);
+        }
+        try testing.expectEqual(before, counted.allocations);
+    }
+}
+
+test "a block with the prompts of several chats gives the bits of single tokens" {
+    const tp = try base.TestPool.start();
+    defer tp.stop();
+    const tiny = try base.Tiny.create(gpa, 0x5eed);
+    defer tiny.destroy(gpa);
+    const counts = [_]usize{ 90, 1, 120, 45 };
+    var wide: [counts.len]nemo.State = undefined;
+    var single: [counts.len]nemo.State = undefined;
+    for (&wide, &single) |*a, *b| {
+        a.* = try alloc(tiny, tp);
+        b.* = try alloc(tiny, tp);
+    }
+    defer for (&wide, &single) |*a, *b| {
+        a.free();
+        b.free();
+    };
+    var batch = try nemo_batch.Batch.alloc(gpa, &wide[0], tiny.config, nemo_batch.max_block);
+    defer batch.free();
+    var ids: [256]u32 = undefined;
+    tokens(&ids, 3);
+    var states: [256]*nemo.State = undefined;
+    var wanted: [256]bool = @splat(false);
+    var n: usize = 0;
+    for (counts, &wide) |count, *state| {
+        @memset(states[n..][0..count], state);
+        n += count;
+        wanted[n - 1] = true;
+    }
+    try nemo_batch.forwardRows(&batch, &states, &tiny.model, &ids, &wanted);
+    n = 0;
+    for (counts, &wide, &single) |count, *a, *b| {
+        _ = try nemo.prefill(b, &tiny.model, ids[n..][0..count]);
+        try same(b, a);
+        n += count;
+    }
+    // Each chat goes on alone.
+    for (&wide, &single) |*a, *b| {
+        const one = [_]*nemo.State{a};
+        try nemo_batch.forwardChats(&batch, &one, &tiny.model, &.{6});
+        _ = try nemo.forward(b, &tiny.model, 6);
+        try same(b, a);
+    }
+}
+
 /// A Nemo engine on the tiny model that steps through rows.
 const Rig = struct {
     tp: base.TestPool,

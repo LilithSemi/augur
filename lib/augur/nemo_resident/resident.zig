@@ -1033,6 +1033,10 @@ pub const head_start = mtpw + moe_bytes + sparse_bytes + qbytes(d, 2 * d);
 const mtpm = 33 * X.count + 8 * sparse_meta;
 pub const mtpCache = cacheOffset(8);
 
+test {
+    _ = Plan;
+}
+
 test "Nemo resident output head in eight bits reads quantized inputs and changes one size" {
     var plain = Batch{ .n = 9, .layer = 0, .slot = 3 };
     var small_head = Batch{ .n = 9, .layer = 0, .slot = 3, .head = .q8 };

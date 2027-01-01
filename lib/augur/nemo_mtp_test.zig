@@ -463,17 +463,17 @@ test "prefilling in rows gives the head cache and the state of prefilling one to
     defer arena.deinit();
     const weights = try tinyHead(gpa, arena.allocator(), 0x4ead);
 
-    for ([_]usize{ 1, 2, 5, 6, 33, 70 }) |count| {
-        var ids: [70]u32 = undefined;
+    for ([_]usize{ 1, 2, 5, 6, 33, 70, 300 }) |count| {
+        var ids: [300]u32 = undefined;
         promptOf(&ids);
         for ([_]bool{ false, true }) |shared| {
-            var single = try nemo.State.alloc(gpa, &tp.exec, &tiny.model, tiny.config, 128);
+            var single = try nemo.State.alloc(gpa, &tp.exec, &tiny.model, tiny.config, 320);
             defer single.free();
             single.expert_provider = tiny.float_experts.provider();
-            var grouped = try nemo.State.alloc(gpa, &tp.exec, &tiny.model, tiny.config, 128);
+            var grouped = try nemo.State.alloc(gpa, &tp.exec, &tiny.model, tiny.config, 320);
             defer grouped.free();
             grouped.expert_provider = tiny.float_experts.provider();
-            var wide = try nemo_batch.Batch.alloc(gpa, &grouped, tiny.config, 32);
+            var wide = try nemo_batch.Batch.alloc(gpa, &grouped, tiny.config, nemo_batch.max_block);
             defer wide.free();
 
             var want = try nemo_spec.Speculator.init(gpa, &single, &weights, tiny.config, 2, null);
@@ -488,6 +488,26 @@ test "prefilling in rows gives the head cache and the state of prefilling one to
             try testing.expectEqualSlices(f32, want.hidden, got.hidden);
             try testing.expectEqualSlices(f32, single.logits, grouped.logits);
             try testing.expectEqual(single.pos, grouped.pos);
+
+            // A text that goes on starts with the entry of the last position.
+            const more = ids[0..9];
+            try want.head.remember(&tiny.model, more[0], want.hidden);
+            _ = try want.prefill(&single, &tiny.model, more);
+            _ = try got.prefillRows(&grouped, &tiny.model, more);
+            try expectSameCache(&want.head, &got.head);
+            try testing.expectEqual(count + 8, got.head.len());
+            try testing.expectEqualSlices(f32, want.hidden, got.hidden);
+            try testing.expectEqualSlices(f32, single.logits, grouped.logits);
+            want.head.experts = floatExperts(tiny);
+            got.head.experts = floatExperts(tiny);
+            var room: [2][2]u32 = undefined;
+            var asks: [2]drafts.Ask = .{ .{ .room = 2, .out = &room[0] }, .{ .room = 2, .out = &room[1] } };
+            try want.step(&single, &tiny.model, 2, &asks[0]);
+            try got.step(&grouped, &tiny.model, 2, &asks[1]);
+            try testing.expectEqualSlices(u32, room[0][0..asks[0].accepted], room[1][0..asks[1].accepted]);
+            try testing.expectEqual(asks[0].next, asks[1].next);
+            try testing.expectEqualSlices(f32, single.logits, grouped.logits);
+            try expectSameCache(&want.head, &got.head);
         }
     }
 }

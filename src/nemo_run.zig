@@ -36,7 +36,11 @@ pub const Progress = struct {
             .near_experts => try say(out, "expert copies for the work groups {d} bytes in {d:.0} ms\n", .{ r.near_bytes, millisOf(r.near_ns) }),
             .resident => try say(out, "resident placed {d} bytes in {d:.0} ms\n", .{ r.resident_bytes, millisOf(r.resident_ns) }),
             .cards_open => try say(out, "Tenstorrent cards {s} open, {d:.1} GiB of card memory\n", .{ cardText(&cards_text, r.cards()), @as(f64, @floatFromInt(r.card_have)) / (1 << 30) }),
-            .cards => try say(out, "Nemo on Tenstorrent cards {s}, {d} matrices and {d} expert layers, {d} card bytes in {d:.0} ms\n", .{ cardText(&cards_text, r.cards()), r.card_matrices, r.card_layers, r.card_bytes, millisOf(r.card_ns) }),
+            .cards => {
+                try say(out, "Nemo on Tenstorrent cards {s}, {d} matrices and {d} expert layers, {d} card bytes in {d:.0} ms\n", .{ cardText(&cards_text, r.cards()), r.card_matrices, r.card_layers, r.card_bytes, millisOf(r.card_ns) });
+                if (r.card_copies != 0) try say(out, "{d} matrices have a copy on every card for reading prompts\n", .{r.card_copies});
+                if (r.card_copies_dropped) try say(out, "the cards have no room for the {d:.1} GiB that copies of the matrices take, so prompts are read slower\n", .{@as(f64, @floatFromInt(r.card_copies_need)) / (1 << 30)});
+            },
             .device => try say(out, "device placed {d} bytes in {d:.0} ms\n", .{ r.device_bytes, millisOf(r.device_ns) }),
             .head_device => try say(out, "device placed {d} head bytes\n", .{r.head_device_bytes}),
             .device_model => {
@@ -58,6 +62,7 @@ fn cardsProblem(args: cli.Args) ?[]const u8 {
     if (args.expert_load == .vram or args.expert_load == .vram_ram or args.expert_list != null) return "keeps all experts on the cards, leave out --expert-load vram and --expert-list";
     if (args.nemo_parts != null) return "does not go with --nemo-parts, use --cards";
     if (args.slots == 0 or args.slots > nemo_model.card_slots) return "takes 1 to 32 slots";
+    if (args.slab) |rows| if (rows < 32 or rows > nemo_model.max_block) return "takes --slab from 32 to 256";
     return null;
 }
 
@@ -167,7 +172,7 @@ fn open(
         },
         .expert_lists = lists.items,
         .device = if (cards)
-            .{ .tenstorrent = .{ .cards = card_list, .slots = slots, .clock = frontend.clockOf(args) } }
+            .{ .tenstorrent = .{ .cards = card_list, .slots = slots, .clock = frontend.clockOf(args), .block = args.slab orelse nemo_model.max_block } }
         else if (args.nemo_resident)
             .{ .full = .{ .ordinal = args.device, .slots = slots, .block_prefill = dispatched and args.nemo_block_prefill, .cuts = cuts } }
         else if (nvidia)
@@ -239,10 +244,13 @@ pub fn launch(
     const model = try open(gpa, io, args, path, &workers, info, true, true);
     defer model.close();
     try info.flush();
+    var served = args;
+    if (model.tensix != null) served.slab = @intCast(model.promptRows());
     const reserved: u32 = args.seq orelse if (args.nemo_resident) 8192 else serve_window;
-    if (mode == .serve) return frontend.listen(gpa, io, args.serve.?, args, sampling, .{ .nemo = model }, if (model.tensix) |card| &card.clock else null, model.engine(), model.text().?, reserved, &workers);
+    defer model.printPasses(info) catch {};
+    if (mode == .serve) return frontend.listen(gpa, io, args.serve.?, served, sampling, .{ .nemo = model }, if (model.tensix) |card| &card.clock else null, model.engine(), model.text().?, reserved, &workers);
     const first: ?[]const u8 = if (prompt_text.len > 0) prompt_text else null;
-    return frontend.converse(gpa, io, args, sampling, first, .{ .nemo = model }, model.engine(), model.text().?, reserved, interactive, &workers);
+    return frontend.converse(gpa, io, served, sampling, first, .{ .nemo = model }, model.engine(), model.text().?, reserved, interactive, &workers);
 }
 
 /// Positions a server or chat keeps per conversation.
@@ -757,7 +765,11 @@ test "the options that do not go with the cards are named" {
         .{ .args = .{ .expert_load = .vram }, .text = "--expert-load" },
         .{ .args = .{ .expert_list = "list.json" }, .text = "--expert-list" },
         .{ .args = .{ .nemo_parts = "0:72" }, .text = "--nemo-parts" },
+        .{ .args = .{ .slab = 31 }, .text = "--slab" },
+        .{ .args = .{ .slab = 257 }, .text = "--slab" },
     };
+    args = .{ .compute = "tenstorrent", .slab = 64 };
+    try std.testing.expectEqual(null, cardsProblem(args));
     for (refused) |case| try std.testing.expect(std.mem.indexOf(u8, cardsProblem(case.args).?, case.text) != null);
 }
 

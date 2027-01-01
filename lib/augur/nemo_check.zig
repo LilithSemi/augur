@@ -1,9 +1,12 @@
 //! Runs the Mistral 5 Nano checkpoint through Augur and compares against values from the numpy
 //! reference. Usage: nemo_check DIR [--rms] [--snap FILE] [--threads N] [--expert-ways N] [--profile] [--resident]
+//! With --cards LIST --text FILE it reads and answers a text on Tenstorrent cards and prints the time of
+//! each part: [--read TOKENS] [--write TOKENS] [--drafts N] [--repeat N] [--block TOKENS] [--window TOKENS] [--pin].
 
 const std = @import("std");
 const augur = @import("augur");
 const augur_weights = @import("augur-weights");
+const card_check = @import("nemo_card_check.zig");
 const Store = augur_weights.Store;
 const nemo = augur.nemo;
 
@@ -134,6 +137,12 @@ fn top5(logits: []const f32) [5]Top {
     return best;
 }
 
+/// The field of `options` that the number after `arg` sets.
+fn numberOf(options: *card_check.Options, arg: []const u8) ?*usize {
+    inline for (.{ "read", "write", "drafts", "repeat", "block", "window" }) |name| if (std.mem.eql(u8, arg, "--" ++ name)) return &@field(options, name);
+    return null;
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -145,6 +154,7 @@ pub fn main(init: std.process.Init) !void {
     var want_profile = false;
     var want_resident = false;
     var expert_ways: usize = augur.latent_moe.default_expert_ways;
+    var on_cards: card_check.Options = .{ .dir = "", .cards = "", .text = "" };
     var it = std.process.Args.Iterator.init(init.minimal.args);
     _ = it.next();
     while (it.next()) |arg| {
@@ -160,11 +170,25 @@ pub fn main(init: std.process.Init) !void {
             expert_ways = try std.fmt.parseInt(usize, it.next() orelse return error.MissingValue, 10);
         } else if (std.mem.eql(u8, arg, "--threads")) {
             threads = try std.fmt.parseInt(usize, it.next() orelse return error.MissingValue, 10);
+            on_cards.threads = threads;
+        } else if (std.mem.eql(u8, arg, "--pin")) {
+            on_cards.pin = true;
+        } else if (std.mem.eql(u8, arg, "--cards")) {
+            on_cards.cards = it.next() orelse return error.MissingValue;
+        } else if (std.mem.eql(u8, arg, "--text")) {
+            on_cards.text = it.next() orelse return error.MissingValue;
+        } else if (numberOf(&on_cards, arg)) |to| {
+            to.* = try std.fmt.parseInt(usize, it.next() orelse return error.MissingValue, 10);
         } else {
             dir = arg;
         }
     }
     const root = dir orelse return error.MissingModelDirectory;
+    if (on_cards.cards.len != 0) {
+        if (on_cards.text.len == 0) return error.MissingText;
+        on_cards.dir = root;
+        return card_check.run(gpa, io, on_cards);
+    }
 
     const shard = try std.fs.path.join(gpa, &.{ root, first_shard });
     defer gpa.free(shard);
