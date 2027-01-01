@@ -24,21 +24,29 @@ augur serve -m DIR --compute tenstorrent --cards 0,1,2,3 -t 16 --slots 1 \
 
 ### Mistral 5 Nano
 
-One user, 8 different questions, 512 answer tokens, 2 drafts, on 2026-12-30.
+One user, 8 different questions of each size, 384 answer tokens, on 2027-01-01. The longest
+prompts are 2 questions with 256 answer tokens.
 
-| Prompt | Reading | Writing |
-| ------ | ------- | ------- |
-| short | | 41.9 |
-| about 6,700 tokens | 207 | 36.5 |
+| Prompt | Reading | First token | Writing, 2 drafts | Writing, no drafts |
+| ------ | ------- | ----------- | ----------------- | ------------------ |
+| about 40 tokens | | 0.14 s | 67.7 | 58.6 |
+| about 870 tokens | 374 | 2.33 s | 68.3 | 53.0 |
+| about 6,700 tokens | 318 | 21.0 s | 55.1 | |
 
-Several users at the same time, short prompts, no drafts, on 2026-12-30:
+```sh
+augur serve -m DIR --compute tenstorrent --cards 0,1,2,3 -t 16 --slots 1 \
+  --cluster --mtp --mtp-depth 2
+```
 
-| Users | Writing, each user | All users together |
-| ----- | ------------------ | ------------------ |
-| 1 | 36 | 35.5 |
-| 4 | 21.7 | 83 |
-| 16 | 11.7 | 174 |
-| 32 | 7.3 | 214 |
+Several users at the same time, short prompts, no drafts, 384 answer tokens, on 2027-01-01.
+`--slots` is the number of users. The last column includes the time to read the prompts.
+
+| Users | First token | Writing, each user | All users together |
+| ----- | ----------- | ------------------ | ------------------ |
+| 1 | 0.15 s | 58.6 | 57.5 |
+| 4 | 0.55 s | 37.2 | 141 |
+| 16 | 1.93 s | 18.3 | 267 |
+| 32 | 3.85 s | 11.0 | 315 |
 
 ## Ampere Altra M128-26, RTX 5070 (12GB), 512GB DDR4
 
