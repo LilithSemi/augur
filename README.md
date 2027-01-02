@@ -2,7 +2,7 @@
 
 Inference engine in pure Zig.
 
-Augur runs large mixture of experts models on one machine. It uses the CPU and the cards
+Augur runs dense and mixture of experts models on one machine. It uses the CPU and the cards
 together, so a model can be larger than the memory of the cards. It compiles its own
 kernels with [Vulcan](https://git.lilithsemi.com/LilithSemi/vulcan) and runs them with
 [Anvil](https://git.lilithsemi.com/LilithSemi/anvil), without LLVM, CUDA or TT-Metal.
@@ -13,6 +13,7 @@ kernels with [Vulcan](https://git.lilithsemi.com/LilithSemi/vulcan) and runs the
 | [Mistral 5 Nano](docs/models/mistral5.md) | safetensors | yes | yes | yes |
 | [DeepSeek V4.1 Flash](docs/models/deepseek.md) | GGUF | yes | no | no |
 | [Qwen3.8-Flash-Next](docs/models/qwen.md) | safetensors | yes | no | yes |
+| [Llama 3.1 and other dense decoders](docs/models/llama.md) | safetensors, GGUF | yes | no | no |
 
 ## Quick start
 

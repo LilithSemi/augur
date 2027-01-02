@@ -6,6 +6,7 @@ pub const template_nemo = @import("augur-chat/template_nemo.zig");
 pub const template_nemo_test = @import("augur-chat/template_nemo_test.zig");
 pub const template_deepseek = @import("augur-chat/template_deepseek.zig");
 pub const template_qwen = @import("augur-chat/template_qwen.zig");
+pub const template_llama3 = @import("augur-chat/template_llama3.zig");
 pub const stream = @import("augur-chat/stream.zig");
 pub const reply = @import("augur-chat/reply.zig");
 pub const stop = @import("augur-chat/stop.zig");
@@ -23,6 +24,7 @@ test {
     _ = arguments;
     _ = template_deepseek;
     _ = @import("augur-chat/template_qwen_test.zig");
+    _ = @import("augur-chat/template_llama3_test.zig");
     _ = @import("augur-chat/template_test.zig");
     _ = @import("augur-chat/template_nemo_test.zig");
     _ = @import("augur-chat/stream_test.zig");

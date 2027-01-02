@@ -1,6 +1,6 @@
 # Documentation
 
-Augur runs large mixture of experts models on one machine. These pages describe how to
+Augur runs dense and mixture of experts models on one machine. These pages describe how to
 run it, the models, and the hardware that it uses.
 
 - [getting-started.md](getting-started.md) - build, ask, chat, serve and test.
@@ -15,6 +15,7 @@ run it, the models, and the hardware that it uses.
 - [models/deepseek.md](models/deepseek.md) - DeepSeek V4.1 Flash on the CPU.
 - [models/qwen.md](models/qwen.md) - Qwen3.8-Flash-Next on the CPU and on Tenstorrent
   cards.
+- [models/llama.md](models/llama.md) - Llama 3.1 on the CPU, with safetensors or GGUF.
 
 ## Targets
 

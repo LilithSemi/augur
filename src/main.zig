@@ -12,6 +12,7 @@ const fleet_run = @import("fleet_run.zig");
 const glm_run = @import("glm_run.zig");
 const deepseek_run = @import("deepseek_run.zig");
 const nemo_run = @import("nemo_run.zig");
+const llama_run = @import("llama_run.zig");
 const qwen_run = @import("qwen_run.zig");
 
 const say = console.say;
@@ -148,8 +149,11 @@ fn start(init: std.process.Init) !void {
         gpa.free(config);
         return qwen_run.launch(gpa, io, args, model_path, run_mode, prompt_text, sampling, stdin_tty);
     }
+    if (augur.llama.model.matches(gpa, io, model_path)) {
+        return llama_run.launch(gpa, io, args, model_path, run_mode, prompt_text, sampling, stdin_tty);
+    }
     if (args.slab != null) {
-        try sayf(io, gpa, "error: --slab needs a Qwen checkpoint directory\n", .{});
+        try sayf(io, gpa, "error: --slab needs a Qwen or Llama checkpoint\n", .{});
         std.process.exit(2);
     }
     if (args.card_hyper != null) {
@@ -169,7 +173,7 @@ fn start(init: std.process.Init) !void {
         std.process.exit(2);
     }
     if (args.kv_cache_cpu != null) {
-        try sayf(io, gpa, "error: --kv-cache needs a Qwen checkpoint directory, other models keep one cache format\n", .{});
+        try sayf(io, gpa, "error: --kv-cache needs a Qwen or Llama checkpoint, other models keep one cache format\n", .{});
         std.process.exit(2);
     }
     if (args.thinking_off) {
@@ -221,4 +225,5 @@ fn start(init: std.process.Init) !void {
 test {
     _ = nemo_run;
     _ = qwen_run;
+    _ = llama_run;
 }

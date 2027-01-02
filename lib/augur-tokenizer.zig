@@ -21,6 +21,7 @@ test {
     _ = pretokenize_deepseek;
     _ = pretokenize_qwen;
     _ = @import("augur-tokenizer/hf_qwen_test.zig");
+    _ = @import("augur-tokenizer/hf_llama_test.zig");
     _ = @import("augur-tokenizer/Encoder.zig");
     _ = @import("augur-tokenizer/Vocab.zig");
     _ = @import("augur-tokenizer/special_test.zig");

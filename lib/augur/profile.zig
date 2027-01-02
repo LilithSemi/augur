@@ -15,6 +15,9 @@ pub const Phase = enum {
     attn_norm,
     kda,
     mla,
+    /// The attention of a dense model, with its products nested as `attn_gemv`.
+    attention,
+    attn_gemv,
     hc_post,
     ffn,
     /// Inside `ffn`, so these do not add to the total: the three matrices of an expert, the
@@ -39,6 +42,8 @@ pub const Phase = enum {
             .attn_norm => "attn norm",
             .kda => "kda",
             .mla => "mla",
+            .attention => "attention",
+            .attn_gemv => "  of it, gemv",
             .hc_post => "hc post",
             .ffn => "ffn",
             .ffn_gemv => "  of it, gemv",
@@ -72,7 +77,7 @@ pub const Span = struct {
 
     pub fn sum(self: Span) u64 {
         var out: u64 = 0;
-        inline for (.{ Phase.embed, Phase.hc_pre, Phase.attn_norm, Phase.kda, Phase.mla, Phase.hc_post, Phase.ffn, Phase.head }) |phase| out += self.total(phase);
+        inline for (.{ Phase.embed, Phase.hc_pre, Phase.attn_norm, Phase.kda, Phase.mla, Phase.attention, Phase.hc_post, Phase.ffn, Phase.head }) |phase| out += self.total(phase);
         return out;
     }
 };

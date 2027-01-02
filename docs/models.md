@@ -6,11 +6,12 @@
 | [Mistral 5 Nano](models/mistral5.md) | safetensors | yes | yes | yes | `--mtp` |
 | [DeepSeek V4.1 Flash](models/deepseek.md) | GGUF | yes | no | no | no |
 | [Qwen3.8-Flash-Next](models/qwen.md) | safetensors | yes | no | yes | `--mtp` |
+| [Llama 3.1 and other dense decoders](models/llama.md) | safetensors, GGUF | yes | no | no | no |
 
 `-m` takes the first shard of a GGUF checkpoint, or the directory of a safetensors
 checkpoint. Augur finds the kind of model from the files.
 
-All four are mixture of experts models. They have many experts in each layer, and a
+The first four are mixture of experts models. They have many experts in each layer, and a
 token uses only a few of them. Thus the checkpoint can be much larger than the memory of
 a card, and the memory of the host holds the rest.
 

@@ -59,6 +59,7 @@ pub const nemo_model = @import("augur/nemo_model.zig");
 pub const expert_list = @import("augur/expert_list.zig");
 pub const huge = @import("augur/huge.zig");
 pub const qwen = @import("augur/qwen/qwen.zig");
+pub const llama = @import("augur/llama/llama.zig");
 
 /// Tiny models of both kinds, checkpoint files and the host kernel scope, for tests of code built
 /// on top.
@@ -139,6 +140,7 @@ test {
     _ = @import("augur/rows.zig");
     _ = huge;
     _ = qwen;
+    _ = llama;
     _ = @import("augur/nemo_resident/fixed.zig");
     _ = @import("augur/nemo_resident/chain.zig");
     _ = @import("augur/nemo_resident/resident.zig");

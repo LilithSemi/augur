@@ -95,3 +95,33 @@ Four users, short prompts, the middle of 3 runs:
 ```sh
 augur serve MODEL.gguf --compute cpu -t 64 --slots 1
 ```
+
+### Llama 3.1 8B Instruct
+
+CPU only, 64 threads, 256 answer tokens, on 2027-01-02. Other programs also used the CPU.
+The one-minute load average ranged from about 97 to 125 for BF16 and 94 to 113 for Q8_0.
+Each server ran a warm-up with 128 answer tokens before measurement.
+
+For one user, each row gives the median of four different prompts.
+
+| Weights | Prompt | Reading | First token | Writing |
+| ------- | ------ | ------- | ----------- | ------- |
+| BF16 safetensors | about 60 tokens | | 4.98 s | 2.54 |
+| Q8_0 GGUF | about 60 tokens | | 1.41 s | 5.35 |
+| BF16 safetensors | about 860 tokens | 15.0 | 57.3 s | 2.43 |
+| Q8_0 GGUF | about 860 tokens | 47.2 | 18.3 s | 5.10 |
+
+For four users with short prompts, each row gives the median of three runs.
+The total includes the time to read the prompts.
+
+| Weights | First token | Tokens/s each | Tokens/s total |
+| ------- | ----------- | ------------- | -------------- |
+| BF16 safetensors | 19.1 s | 2.24 | 7.57 |
+| Q8_0 GGUF | 5.60 s | 4.61 | 16.67 |
+
+```sh
+augur serve -m DIR --compute cpu -t 64 --slots 1
+augur serve -m MODEL.gguf --compute cpu -t 64 --slots 1
+```
+
+Use `--slots 4` for four users.

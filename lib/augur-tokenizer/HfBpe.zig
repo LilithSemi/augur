@@ -1,10 +1,11 @@
 //! A byte level BPE tokenizer read from a Hugging Face `tokenizer.json`. The pre-tokenizer must
-//! be the Qwen pattern. The text is not normalised, so it must already be in form NFC, as
-//! the text of a chat is.
+//! be the Qwen pattern or the Llama 3 pattern. The text is not normalised, so it must already
+//! be in form NFC, as the text of a chat is.
 
 const std = @import("std");
 const gpt2_bytes = @import("gpt2_bytes.zig");
-const pretokenize = @import("pretokenize_qwen.zig");
+const pretokenize_qwen = @import("pretokenize_qwen.zig");
+const pretokenize_llama = @import("pretokenize.zig");
 
 pub const Error = error{
     Malformed,
@@ -15,6 +16,24 @@ pub const Error = error{
 } || std.mem.Allocator.Error;
 
 const HfBpe = @This();
+
+/// The regular expression that cuts a text into words before the merges run.
+pub const Pattern = enum {
+    qwen,
+    llama3,
+
+    /// The text of the expression in a `tokenizer.json`.
+    pub fn source(self: Pattern) []const u8 {
+        return switch (self) {
+            .qwen => pretokenize_qwen.pattern,
+            .llama3 => llama3_pattern,
+        };
+    }
+};
+
+const llama3_pattern =
+    \\(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+;
 
 /// A token that stands for itself in a text. `start` and `len` locate its text in `added_bytes`.
 pub const Added = struct {
@@ -36,6 +55,9 @@ merges: std.AutoHashMapUnmanaged(u64, Merge),
 added: []Added,
 added_bytes: []u8,
 leads: std.StaticBitSet(256),
+pattern: Pattern,
+/// Set when a word that is a token of the vocabulary becomes that token with no merges.
+whole: ?std.StringHashMapUnmanaged(u32),
 
 const Merge = struct { rank: u32, id: u32 };
 
@@ -46,7 +68,8 @@ const Raw = struct {
     merge_ends: std.ArrayList(u32) = .empty,
     added: std.ArrayList(Added) = .empty,
     added_bytes: std.ArrayList(u8) = .empty,
-    pattern_ok: bool = false,
+    pattern: ?Pattern = null,
+    ignore_merges: bool = false,
 };
 
 pub fn init(allocator: std.mem.Allocator, json: []const u8) Error!HfBpe {
@@ -61,14 +84,14 @@ pub fn init(allocator: std.mem.Allocator, json: []const u8) Error!HfBpe {
         if (std.mem.eql(u8, key.text, "added_tokens")) {
             try readAdded(&scanner, t, &raw);
         } else if (std.mem.eql(u8, key.text, "pre_tokenizer")) {
-            raw.pattern_ok = try readPattern(&scanner, t);
+            raw.pattern = try readPattern(&scanner, t);
         } else if (std.mem.eql(u8, key.text, "model")) {
             try readModel(&scanner, t, &raw);
         } else {
             scanner.skipValue() catch return error.Malformed;
         }
     }
-    if (!raw.pattern_ok) return error.UnsupportedPattern;
+    const pattern = raw.pattern orelse return error.UnsupportedPattern;
 
     var max_id: u32 = 0;
     var ids = raw.vocab.valueIterator();
@@ -141,19 +164,37 @@ pub fn init(allocator: std.mem.Allocator, json: []const u8) Error!HfBpe {
     var leads: std.StaticBitSet(256) = .empty;
     for (added) |item| if (item.len > 0) leads.set(added_bytes[item.start]);
 
+    const owned = try bytes.toOwnedSlice(allocator);
+    errdefer allocator.free(owned);
+    var whole: ?std.StringHashMapUnmanaged(u32) = null;
+    errdefer if (whole) |*map| map.deinit(allocator);
+    if (raw.ignore_merges) {
+        var map: std.StringHashMapUnmanaged(u32) = .empty;
+        errdefer map.deinit(allocator);
+        try map.ensureTotalCapacity(allocator, @intCast(raw.vocab.count()));
+        for (texts, is_added, 0..) |_, added_token, id| {
+            if (added_token or offsets[id] == offsets[id + 1]) continue;
+            map.putAssumeCapacity(owned[offsets[id]..offsets[id + 1]], @intCast(id));
+        }
+        whole = map;
+    }
+
     return .{
         .allocator = allocator,
-        .bytes = try bytes.toOwnedSlice(allocator),
+        .bytes = owned,
         .offsets = offsets,
         .byte_ids = byte_ids,
         .merges = merges,
         .added = added,
         .added_bytes = added_bytes,
         .leads = leads,
+        .pattern = pattern,
+        .whole = whole,
     };
 }
 
 pub fn deinit(self: *HfBpe) void {
+    if (self.whole) |*map| map.deinit(self.allocator);
     self.allocator.free(self.added_bytes);
     self.allocator.free(self.added);
     self.merges.deinit(self.allocator);
@@ -239,7 +280,13 @@ const Scratch = struct {
 fn encodeRun(self: HfBpe, allocator: std.mem.Allocator, text: []const u8, out: *std.ArrayList(u32), scratch: *Scratch) Error!void {
     if (text.len == 0) return;
     scratch.ends.clearRetainingCapacity();
-    try pretokenize.split(allocator, text, &scratch.ends);
+    switch (self.pattern) {
+        .qwen => try pretokenize_qwen.split(allocator, text, &scratch.ends),
+        .llama3 => pretokenize_llama.split(allocator, text, &scratch.ends) catch |err| return switch (err) {
+            error.Malformed => error.InvalidUtf8,
+            error.OutOfMemory => error.OutOfMemory,
+        },
+    }
     var start: usize = 0;
     for (scratch.ends.items) |end| {
         try self.encodePiece(allocator, text[start..end], out, scratch);
@@ -250,6 +297,9 @@ fn encodeRun(self: HfBpe, allocator: std.mem.Allocator, text: []const u8, out: *
 const no_rank = std.math.maxInt(u32);
 
 fn encodePiece(self: HfBpe, allocator: std.mem.Allocator, piece: []const u8, out: *std.ArrayList(u32), scratch: *Scratch) Error!void {
+    if (self.whole) |map| {
+        if (map.get(piece)) |id| return out.append(allocator, id);
+    }
     const symbols = &scratch.symbols;
     symbols.clearRetainingCapacity();
     for (piece) |b| try symbols.append(allocator, self.byte_ids[b]);
@@ -360,11 +410,11 @@ fn readAdded(scanner: *std.json.Scanner, arena: std.mem.Allocator, raw: *Raw) Er
     }
 }
 
-/// Reads the pre-tokenizer and says whether it holds the Qwen pattern. A `Regex` of another
-/// pattern makes it false.
-fn readPattern(scanner: *std.json.Scanner, arena: std.mem.Allocator) Error!bool {
+/// Reads the pre-tokenizer and says which pattern it holds. A `Regex` of another pattern gives
+/// null.
+fn readPattern(scanner: *std.json.Scanner, arena: std.mem.Allocator) Error!?Pattern {
     var depth: usize = 0;
-    var found = false;
+    var found: ?Pattern = null;
     var want_value = false;
     while (true) {
         const token = try nextToken(scanner, arena);
@@ -373,8 +423,9 @@ fn readPattern(scanner: *std.json.Scanner, arena: std.mem.Allocator) Error!bool 
             .object_end, .array_end => depth -= 1,
             else => if (textOf(token)) |item| {
                 if (want_value) {
-                    if (!std.mem.eql(u8, item.text, pretokenize.pattern)) return false;
-                    found = true;
+                    found = for (std.enums.values(Pattern)) |candidate| {
+                        if (std.mem.eql(u8, item.text, candidate.source())) break candidate;
+                    } else return null;
                     want_value = false;
                 } else if (std.mem.eql(u8, item.text, "Regex")) {
                     want_value = true;
@@ -395,6 +446,12 @@ fn readModel(scanner: *std.json.Scanner, arena: std.mem.Allocator, raw: *Raw) Er
             }
         } else if (std.mem.eql(u8, key.text, "merges")) {
             try readMerges(scanner, arena, raw);
+        } else if (std.mem.eql(u8, key.text, "ignore_merges")) {
+            raw.ignore_merges = switch (scanner.next() catch return error.Malformed) {
+                .true => true,
+                .false => false,
+                else => return error.Malformed,
+            };
         } else {
             scanner.skipValue() catch return error.Malformed;
         }

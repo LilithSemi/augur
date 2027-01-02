@@ -193,4 +193,14 @@ pub fn build(b: *std.Build) void {
     const qwen_check = b.addExecutable(.{ .name = "qwen-check", .root_module = qwen_check_mod });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = qwen_check_mod, .filters = test_filters })).step);
     b.step("qwen-check", "Install the Qwen3.8-Flash-Next checkpoint check").dependOn(&b.addInstallArtifact(qwen_check, .{}).step);
+
+    const llama_check_mod = b.createModule(.{
+        .root_source_file = b.path("lib/augur/llama_check.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    llama_check_mod.addImport("augur", mod);
+    llama_check_mod.addImport("augur-weights", weights_mod);
+    const llama_check = b.addExecutable(.{ .name = "llama-check", .root_module = llama_check_mod });
+    b.step("llama-check", "Install the dense checkpoint check").dependOn(&b.addInstallArtifact(llama_check, .{}).step);
 }
