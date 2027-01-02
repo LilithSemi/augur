@@ -4,9 +4,13 @@
 const std = @import("std");
 const augur_weights = @import("augur-weights");
 const Context = @import("Context.zig").Context;
+const Pool = @import("pool.zig").Pool;
 const DeepseekConfig = @import("DeepseekConfig.zig").DeepseekConfig;
 const Scope = @import("host_scope_test.zig").Scope;
 const deepseek = @import("deepseek.zig");
+const engine = @import("engine.zig");
+const fast = @import("deepseek_experts.zig");
+const host_four = @import("host_four.zig");
 const engine_deepseek = @import("engine_deepseek.zig");
 const files = @import("loader_test.zig");
 const loader = @import("deepseek_loader.zig");
@@ -14,14 +18,12 @@ const loader = @import("deepseek_loader.zig");
 const testing = std.testing;
 
 const vocab = 16;
-const hidden = 64;
 const heads = 4;
 const dim = 32;
 const q_rank = 10;
 const groups = 2;
 const o_rank = 6;
 const index_heads = 2;
-const width = 8;
 const experts = 5;
 const ratios = [_]i32{ 0, 2, 2, 1, 1, 1 };
 const kv_sources = [_]i32{ 1, 3 };
@@ -30,15 +32,46 @@ const engram_layers = [_]i32{ 0, 2 };
 const primes = [_]i32{ 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53 };
 const offsets = [_]i32{ 0, 11, 24, 41, 60, 83, 0, 31, 68, 109, 152, 199 };
 
+const Size = struct {
+    hidden: u32,
+    width: u32,
+    /// Stores matrices in the formats that a Q4_K_M file mixes.
+    mixed: bool = false,
+};
+
+/// The one that the reference ran.
+const small: Size = .{ .hidden = 64, .width = 8 };
+const wide: Size = .{ .hidden = 256, .width = 256, .mixed = true };
+
+fn kindOf(name: []const u8) augur_weights.QuantType {
+    for ([_]struct { []const u8, augur_weights.QuantType }{
+        .{ "gate_exps", .q4_k },  .{ "up_exps", .q4_k },       .{ "down_exps", .q6_k },
+        .{ "gate_shexp", .q4_k }, .{ "up_shexp", .q4_k },      .{ "down_shexp", .q6_k },
+        .{ "attn_q_a.", .q4_k },  .{ "attn_kv.", .q8_0 },      .{ "attn_compressor_kv", .q8_0 },
+        .{ "token_embd", .q4_k }, .{ "output.weight", .q6_k },
+    }) |pair| if (std.mem.indexOf(u8, name, pair[0]) != null) return pair[1];
+    return .f32;
+}
+
 /// Fills tensors from one sequence of numbers, in the order of the calls.
 const Source = struct {
     writer: files.Writer,
+    size: Size,
     seed: u32 = 1,
     layer: usize = 0,
 
     fn put(self: *Source, name: []const u8, dims: []const u64, base: f64, span: f64) !void {
         var count: usize = 1;
         for (dims) |d| count *= d;
+        const kind: augur_weights.QuantType = if (self.size.mixed) kindOf(name) else .f32;
+        if (kind != .f32) {
+            const data = try testing.allocator.alloc(u8, @intCast(try augur_weights.quant.rowBytes(kind, count)));
+            defer testing.allocator.free(data);
+            self.seed +%= 1;
+            var prng = std.Random.DefaultPrng.init(self.seed);
+            host_four.sample(prng.random(), kind, data);
+            return self.writer.blocks(name, dims, kind, data);
+        }
         const values = try testing.allocator.alloc(f32, count);
         defer testing.allocator.free(values);
         for (values) |*v| {
@@ -54,7 +87,7 @@ const Source = struct {
     }
 };
 
-fn writeMetadata(w: *files.Writer) !void {
+fn writeMetadata(w: *files.Writer, size: Size) !void {
     const tokens: [vocab][]const u8 = @splat("t");
     var map: [vocab]i32 = undefined;
     for (&map, 0..) |*m, i| m.* = @intCast(if (i < 12) i else i - 8);
@@ -63,7 +96,7 @@ fn writeMetadata(w: *files.Writer) !void {
     inline for (.{
         .{ "block_count", ratios.len },
         .{ "context_length", 1024 },
-        .{ "embedding_length", hidden },
+        .{ "embedding_length", size.hidden },
         .{ "attention.head_count", heads },
         .{ "attention.key_length", dim },
         .{ "attention.q_lora_rank", q_rank },
@@ -80,7 +113,7 @@ fn writeMetadata(w: *files.Writer) !void {
         .{ "rope.scaling.original_context_length", 8 },
         .{ "expert_count", experts },
         .{ "expert_used_count", 2 },
-        .{ "expert_feed_forward_length", width },
+        .{ "expert_feed_forward_length", size.width },
         .{ "hyper_connection.count", 4 },
         .{ "hyper_connection.sinkhorn_iterations", 20 },
         .{ "engram.max_ngram_size", 4 },
@@ -114,6 +147,8 @@ fn has(list: []const i32, i: usize) bool {
 }
 
 fn writeLayer(s: *Source, i: usize) !void {
+    const hidden = s.size.hidden;
+    const width = s.size.width;
     s.layer = i;
     try s.blk("attn_norm", &.{hidden}, 1, 0.5);
     try s.blk("ffn_norm", &.{hidden}, 1, 0.5);
@@ -163,15 +198,16 @@ pub const Tiny = struct {
     config: DeepseekConfig,
     model: loader.Model,
 
-    pub fn init(self: *Tiny) !void {
-        var s: Source = .{ .writer = .{ .allocator = testing.allocator } };
+    pub fn init(self: *Tiny, size: Size) !void {
+        const hidden = size.hidden;
+        var s: Source = .{ .writer = .{ .allocator = testing.allocator }, .size = size };
         defer s.writer.deinit();
-        try writeMetadata(&s.writer);
+        try writeMetadata(&s.writer, size);
         try s.put("token_embd.weight", &.{ hidden, vocab }, 0, 1);
         for (0..ratios.len) |i| try writeLayer(&s, i);
         try s.put("output_norm.weight", &.{hidden}, 1, 0.5);
         try s.put("output.weight", &.{ hidden, vocab }, 0, 0.3);
-        try testing.expectEqual(796711071, s.seed);
+        if (!size.mixed) try testing.expectEqual(796711071, s.seed);
         const bytes = try s.writer.finish();
         defer testing.allocator.free(bytes);
 
@@ -211,35 +247,146 @@ const tolerance = 2e-2;
 
 test "a tiny DeepSeek model gives the logits of the reference" {
     var tiny: Tiny = undefined;
-    try tiny.init();
+    try tiny.init(small);
     defer tiny.deinit();
     var scope = try Scope.init(testing.allocator);
     defer scope.deinit();
     const exec: Context = .{ .compute = &scope.engine };
-    var state = try deepseek.State.alloc(testing.allocator, &exec, &tiny.config, prompt.len);
+    var pass = try deepseek.Pass.alloc(testing.allocator, &exec, &tiny.config, 1, prompt.len);
+    defer pass.free();
+    var state = try deepseek.State.alloc(testing.allocator, &tiny.config, prompt.len);
     defer state.free();
     // The second round shows that a reset leaves nothing behind.
     for (0..2) |_| {
         state.reset();
         var next: usize = 0;
         for (prompt, 0..) |token, t| {
-            const got = try deepseek.forward(&state, &tiny.model, token);
+            const got = try deepseek.forward(&pass, &state, &tiny.model, token);
             if (next == expected.len or expected[next][0] != t) continue;
             for (expected[next][1], got) |want, v| try testing.expectApproxEqAbs(want, v, tolerance);
             next += 1;
         }
         try testing.expectEqual(expected.len, next);
-        try testing.expectError(error.Malformed, deepseek.forward(&state, &tiny.model, 1));
+        try testing.expectError(error.Malformed, deepseek.forward(&pass, &state, &tiny.model, 1));
+        try testing.expectError(error.Malformed, deepseek.prefill(&pass, &state, &tiny.model, &.{1}));
+    }
+}
+
+/// Everything that a later token can read.
+fn expectSame(want: *const deepseek.State, got: *const deepseek.State) !void {
+    try testing.expectEqual(want.pos, got.pos);
+    try testing.expectEqual(want.tail, got.tail);
+    try testing.expectEqualSlices(f32, want.last, got.last);
+    const rows = @min(want.pos, want.config.window);
+    for (0..want.config.layers) |i| try testing.expectEqualSlices(f32, want.ring(i)[0 .. rows * dim], got.ring(i)[0 .. rows * dim]);
+    for (want.histories, got.histories) |a, b| {
+        const entries = want.pos / a.ratio;
+        try testing.expectEqualSlices(f32, a.entries[0 .. entries * dim], b.entries[0 .. entries * dim]);
+        try testing.expectEqualSlices(f32, a.keys[0 .. entries * dim], b.keys[0 .. entries * dim]);
+        const open = want.pos % a.ratio * dim;
+        try testing.expectEqualSlices(f32, a.held[0..open], b.held[0..open]);
+        try testing.expectEqualSlices(f32, a.held_scores[0..open], b.held_scores[0..open]);
+    }
+}
+
+test "a DeepSeek prompt gives the same bits however it is cut into blocks" {
+    try checkBlocks(small, &.{ 2, 3, 5, 7, 13, prompt.len });
+}
+
+test "a DeepSeek file with the formats of Q4_K_M loads and reads in blocks" {
+    try checkBlocks(wide, &.{ 4, 11, prompt.len });
+}
+
+fn checkBlocks(model_size: Size, widths: []const usize) !void {
+    const gpa = testing.allocator;
+    var tiny: Tiny = undefined;
+    try tiny.init(model_size);
+    defer tiny.deinit();
+    try testing.expectEqual(model_size.mixed, fast.supports(&tiny.model.layers[0].moe));
+    var scope = try Scope.init(gpa);
+    defer scope.deinit();
+    const pool = try Pool.init(gpa, 3);
+    defer pool.deinit(gpa);
+    var kernels = (try fast.Kernels.init(gpa, null)).?;
+    defer kernels.deinit();
+    const exec: Context = .{ .compute = &scope.engine, .pool = pool, .ways = pool.slots() };
+    var single = try deepseek.Pass.alloc(gpa, &exec, &tiny.config, 1, prompt.len);
+    defer single.free();
+    single.kernels = &kernels;
+    var want = try deepseek.State.alloc(gpa, &tiny.config, prompt.len);
+    defer want.free();
+    var got = try deepseek.State.alloc(gpa, &tiny.config, prompt.len);
+    defer got.free();
+
+    for (widths) |size| {
+        var pass = try deepseek.Pass.alloc(gpa, &exec, &tiny.config, size, prompt.len);
+        defer pass.free();
+        pass.kernels = &kernels;
+        // The first tokens come alone, so that the blocks start at every kind of position.
+        for (0..5) |start| {
+            want.reset();
+            got.reset();
+            for (prompt[0..start]) |token| {
+                _ = try deepseek.forward(&single, &want, &tiny.model, token);
+                _ = try deepseek.forward(&pass, &got, &tiny.model, token);
+            }
+            var at = start;
+            while (at < prompt.len) {
+                const end = @min(prompt.len, at + size);
+                for (prompt[at..end]) |token| _ = try deepseek.forward(&single, &want, &tiny.model, token);
+                const logits = try deepseek.prefill(&pass, &got, &tiny.model, prompt[at..end]);
+                for (logits) |v| try testing.expect(std.math.isFinite(v));
+                try testing.expectEqualSlices(f32, want.logits, logits);
+                try expectSame(&want, &got);
+                at = end;
+            }
+        }
+    }
+}
+
+test "DeepSeek chats that share a pass end as they do alone" {
+    const gpa = testing.allocator;
+    var tiny: Tiny = undefined;
+    try tiny.init(small);
+    defer tiny.deinit();
+    var scope = try Scope.init(gpa);
+    defer scope.deinit();
+    var model: engine_deepseek.Deepseek = .{ .gpa = gpa, .exec = .{ .compute = &scope.engine }, .config = &tiny.config, .model = &tiny.model, .width = 3 };
+    defer model.deinit();
+    const api = model.interface();
+    try testing.expect(api.info.capabilities.batch and api.info.capabilities.chunked);
+    var shared: [3]*engine.State = undefined;
+    var alone: [3]*engine.State = undefined;
+    for (&shared, &alone, 0..) |*a, *b, i| {
+        a.* = try api.create(gpa, prompt.len);
+        b.* = try api.create(gpa, prompt.len);
+        for ([_]*engine.State{ a.*, b.* }) |state| {
+            api.reset(state);
+            try api.prefill(state, prompt[i .. 4 * i + 2]);
+        }
+    }
+    defer for (shared, alone) |a, b| {
+        api.destroy(gpa, a);
+        api.destroy(gpa, b);
+    };
+    for (0..4) |round| {
+        const tokens = [_]u32{ prompt[round], prompt[round + 5], prompt[round + 9] };
+        try api.stepBatch(&shared, &tokens);
+        for (shared, alone, tokens) |a, b, token| {
+            try api.step(b, token);
+            try testing.expectEqualSlices(f32, api.logits(b), api.logits(a));
+        }
     }
 }
 
 test "a rewound and a copied DeepSeek state go on as the first one did" {
     var tiny: Tiny = undefined;
-    try tiny.init();
+    try tiny.init(small);
     defer tiny.deinit();
     var scope = try Scope.init(testing.allocator);
     defer scope.deinit();
-    var model: engine_deepseek.Deepseek = .{ .exec = .{ .compute = &scope.engine }, .config = &tiny.config, .model = &tiny.model };
+    var model: engine_deepseek.Deepseek = .{ .gpa = testing.allocator, .exec = .{ .compute = &scope.engine }, .config = &tiny.config, .model = &tiny.model, .width = 4 };
+    defer model.deinit();
     const api = model.interface();
     const gpa = testing.allocator;
     const state = try api.create(gpa, prompt.len);
@@ -265,5 +412,12 @@ test "a rewound and a copied DeepSeek state go on as the first one did" {
     try api.prefill(state, &.{ 1, 1, 1, 1 });
     api.markRestore(mark, state);
     try api.prefill(state, prompt[9..]);
+    try testing.expectEqualSlices(f32, want, api.logits(state));
+
+    // The server feeds chunks and asks for the logits at the end.
+    api.markRestore(mark, state);
+    var at: usize = 9;
+    while (at < prompt.len) : (at += 3) try api.advance(state, prompt[at..@min(prompt.len, at + 3)]);
+    try api.finish(state);
     try testing.expectEqualSlices(f32, want, api.logits(state));
 }

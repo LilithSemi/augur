@@ -16,6 +16,11 @@ const max_layers = 128;
 const window_kinds = 3;
 
 pub const DeepseekConfig = struct {
+    /// The widest key that the kernels take.
+    pub const max_head_dim = 512;
+    /// The most groups of heads, which one call multiplies.
+    pub const max_groups = @import("many_gemv.zig").max_products;
+
     arena: std.heap.ArenaAllocator,
     layers: u32,
     context: u64,
@@ -190,8 +195,10 @@ pub const DeepseekConfig = struct {
         inline for (.{ "hidden", "vocab", "heads", "head_dim", "q_rank", "o_rank", "o_groups", "window", "index_heads", "index_dim", "index_top", "candidate_blocks", "candidate_width" }) |name| {
             if (@field(self, name) == 0) return error.Malformed;
         }
+        if (self.hidden % 4 != 0) return error.Malformed;
         if (self.head_dim % 32 != 0 or self.index_dim % 32 != 0) return error.Malformed;
-        if (self.heads % self.o_groups != 0) return error.Malformed;
+        if (@max(self.head_dim, self.index_dim) > max_head_dim) return error.Malformed;
+        if (self.heads % self.o_groups != 0 or self.o_groups > max_groups) return error.Malformed;
         const rope = self.rope;
         if (rope.dim == 0 or rope.dim % 2 != 0 or rope.dim > self.head_dim or rope.dim > self.index_dim) return error.Malformed;
         const moe = self.moe;

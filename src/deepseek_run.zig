@@ -18,7 +18,7 @@ pub fn launch(
 ) !void {
     var workers = try augur.Workers.init(gpa, io, .{ .threads = args.threads });
     defer workers.deinit() catch |err| std.log.warn("could not restore affinity ({t})", .{err});
-    const model = try augur.deepseek_model.Model.open(gpa, io, path, &workers, .{ .pack_experts = args.pack_experts });
+    const model = try augur.deepseek_model.Model.open(gpa, io, path, &workers, .{ .pack_experts = args.pack_experts, .batch_size = args.chunk });
     defer model.close();
     const reserved = args.seq orelse model.serveWindow();
     switch (mode) {
@@ -60,12 +60,15 @@ fn oneshot(
     const budget: usize = args.tokens orelse 256;
     const window = args.seq orelse std.math.cast(u32, ids.len + budget) orelse return error.WindowTooSmall;
     if (ids.len >= window) return error.WindowTooSmall;
-    var state = try augur.deepseek.State.alloc(gpa, &model.deepseek.exec, &model.config, window);
+    const pass = try model.deepseek.reserve(window);
+    var state = try augur.deepseek.State.alloc(gpa, &model.config, window);
     defer state.free();
-    state.kernels = model.deepseek.kernels;
-    const snapshot: []f32 = if (args.sums) try gpa.alloc(f32, model.config.layers * state.residual.len) else &.{};
+    const size = pass.residual.len / pass.width;
+    const snapshot: []f32 = if (args.sums) try gpa.alloc(f32, model.config.layers * size) else &.{};
     defer gpa.free(snapshot);
-    if (args.sums) state.snapshot = snapshot;
+    if (args.sums) pass.snapshot = snapshot;
+    var timing: augur.deepseek.Timing = .{};
+    if (args.profile) pass.timing = &timing;
 
     const entropy: std.Random.IoSource = .{ .io = io };
     var prng = std.Random.DefaultPrng.init(args.seed orelse entropy.interface().int(u64));
@@ -77,12 +80,11 @@ fn oneshot(
     const out = &file.interface;
     const clock = std.Io.Clock.Timestamp.now;
     const start = clock(io, .awake);
-    var logits = try augur.deepseek.prefill(&state, &model.weights, ids);
+    var logits = try augur.deepseek.prefill(pass, &state, &model.weights, ids);
     const read = start.durationTo(clock(io, .awake)).raw.toMilliseconds();
-    if (args.sums) try printSums(out, snapshot, state.residual.len);
-
-    var timing: augur.deepseek.Timing = .{};
-    if (args.profile) state.timing = &timing;
+    if (args.sums) try printSums(out, snapshot, size);
+    const reading = timing;
+    timing = .{};
     var piece: std.ArrayList(u8) = .empty;
     defer piece.deinit(gpa);
     const from = clock(io, .awake);
@@ -99,15 +101,18 @@ fn oneshot(
         }
         try out.flush();
         if (made == budget or state.pos == window) break;
-        logits = try augur.deepseek.forward(&state, &model.weights, token);
+        logits = try augur.deepseek.forward(pass, &state, &model.weights, token);
     }
     const spent = from.durationTo(clock(io, .awake)).raw.toMilliseconds();
     try out.print("\n\nprompt {d} tokens in {d} ms, then {d} ms per token\n", .{ ids.len, read, @divTrunc(spent, @as(i64, @intCast(@max(made, 2) - 1))) });
-    if (args.profile and made > 1) {
-        var it = timing.ns.iterator();
-        while (it.next()) |entry| try out.print("{t:<8} {d:.2} ms per token\n", .{ entry.key, @as(f64, @floatFromInt(entry.value.*)) / 1e6 / @as(f64, @floatFromInt(made - 1)) });
+    if (args.profile) {
+        for (std.enums.values(augur.deepseek.Timing.Phase)) |phase| try out.print("{t:<8} {d:.2} ms per token of the prompt, {d:.2} ms per token written\n", .{ phase, perToken(reading, phase, ids.len), perToken(timing, phase, made - 1) });
     }
     try out.flush();
+}
+
+fn perToken(timing: augur.deepseek.Timing, phase: augur.deepseek.Timing.Phase, tokens: usize) f64 {
+    return @as(f64, @floatFromInt(timing.ns.get(phase))) / 1e6 / @as(f64, @floatFromInt(@max(tokens, 1)));
 }
 
 fn printSums(out: *std.Io.Writer, snapshot: []const f32, size: usize) !void {

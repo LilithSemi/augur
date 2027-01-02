@@ -130,9 +130,10 @@ pub const Options = struct {
     mtp: bool = false,
     mtp_depth: usize = 1,
 
+    /// Prompt tokens per pass for GLM-5.3 and DeepSeek. Null takes the default of the model.
+    batch_size: ?u32 = null,
+
     // GLM-5.3
-    /// Prompt tokens per pass.
-    batch_size: u32 = 64,
     pack_experts: bool = false,
     resident_down: bool = false,
     /// Implies the two above.

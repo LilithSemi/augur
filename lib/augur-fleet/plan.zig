@@ -83,7 +83,7 @@ pub fn resolve(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, con
             // The window has to fit wherever the model runs.
             .window = model.context orelse if (nemo and model.options.nemo_resident) nemo_model.full_window else null,
             .weight = model.weight,
-            .loader = if (deepseek) .{ .deepseek = .{ .pack_experts = model.options.pack_experts } } else if (nemo) .{ .nemo = nemoOptions(model) } else .{ .glm = glmOptions(model) },
+            .loader = if (deepseek) .{ .deepseek = .{ .pack_experts = model.options.pack_experts, .batch_size = model.options.batch_size } } else if (nemo) .{ .nemo = nemoOptions(model) } else .{ .glm = glmOptions(model) },
             .place = .{
                 .states = nemo and model.options.nemo_resident,
                 .slots = model.slots,
@@ -280,7 +280,7 @@ fn mismatch(arena: std.mem.Allocator, model: *const config_mod.Model, nemo: bool
     return null;
 }
 
-/// DeepSeek has one option, and no device mode.
+/// DeepSeek has two options, and no device mode.
 fn deepseekMismatch(arena: std.mem.Allocator, model: *const config_mod.Model) error{OutOfMemory}!?[]const u8 {
     if (model.gpu != null) return try arena.print("{s}: DeepSeek runs on the CPU only for now, leave out gpu", .{model.name});
     const o = &model.options;
@@ -296,7 +296,7 @@ fn deepseekMismatch(arena: std.mem.Allocator, model: *const config_mod.Model) er
     if (o.card_experts != defaults.card_experts) return try arena.print("{s}: card_experts is an option of Qwen models", .{model.name});
     if (o.resident != defaults.resident) return try arena.print("{s}: DeepSeek does not have the option resident yet", .{model.name});
     inline for (nemo_only ++ glm_only) |field| {
-        if (comptime std.mem.eql(u8, field, "pack_experts")) continue;
+        if (comptime std.mem.eql(u8, field, "pack_experts") or std.mem.eql(u8, field, "batch_size")) continue;
         if (@field(o, field) != @field(defaults, field)) return try arena.print("{s}: DeepSeek does not have the option {s}", .{ model.name, field });
     }
     return null;
@@ -333,7 +333,7 @@ fn glmOptions(model: *const config_mod.Model) glm_model.Options {
         .pack_experts = o.pack_experts or o.resident_active,
         .resident_down = o.resident_down or o.resident_active,
         .resident_active = o.resident_active,
-        .chunk = o.batch_size,
+        .chunk = o.batch_size orelse 64,
     };
 }
 

@@ -10,7 +10,7 @@ const jit = @import("jit.zig");
 const loader = @import("deepseek_loader.zig");
 const DeepseekConfig = @import("DeepseekConfig.zig").DeepseekConfig;
 const Workers = @import("Workers.zig").Workers;
-const low_bit = @import("host_low_bit.zig");
+const experts = @import("deepseek_experts.zig");
 
 const Allocator = std.mem.Allocator;
 const Store = augur_weights.Store;
@@ -30,6 +30,8 @@ pub const Options = struct {
     /// Unpacks most experts into memory. It takes about 140 GiB beside the files and makes them
     /// four times as fast.
     pack_experts: bool = false,
+    /// Prompt tokens in one pass.
+    batch_size: ?u32 = null,
 };
 
 pub const Model = struct {
@@ -40,7 +42,7 @@ pub const Model = struct {
     vocab: tokenizer.Vocab,
     encoder: tokenizer.Encoder,
     weights: loader.Model,
-    kernels: ?low_bit.Kernels,
+    kernels: ?experts.Kernels,
     packed_bytes: usize,
     deepseek: engine_deepseek.Deepseek,
     deepseek_text: engine_deepseek.DeepseekText,
@@ -68,10 +70,12 @@ pub const Model = struct {
         self.deepseek_text = try .init(gpa, &self.vocab, &self.encoder);
         errdefer self.deepseek_text.deinit(gpa);
 
-        self.kernels = try low_bit.Kernels.init(gpa, null);
+        self.kernels = try experts.Kernels.init(gpa, null);
         errdefer if (self.kernels) |*k| k.deinit();
         try workers.start(null);
         self.deepseek = .{
+            .gpa = gpa,
+            .width = std.math.clamp(options.batch_size orelse engine_deepseek.default_width, 1, engine_deepseek.max_width),
             .exec = .{ .compute = &self.device, .pool = workers.pool, .ways = workers.threads },
             .config = &self.config,
             .model = &self.weights,
@@ -84,6 +88,7 @@ pub const Model = struct {
     /// Destroy every state of the engine first.
     pub fn close(self: *Model) void {
         const gpa = self.gpa;
+        self.deepseek.deinit();
         self.deepseek_text.deinit(gpa);
         if (self.kernels) |*k| k.deinit();
         self.weights.deinit();

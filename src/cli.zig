@@ -77,7 +77,8 @@ pub const Args = struct {
     adaptive_moe: bool = false,
     adaptive_draft: bool = false,
     draft_margin: f32 = 0,
-    chunk: u32 = 64,
+    /// Null takes the default of the model.
+    chunk: ?u32 = null,
     slots: u32 = 3,
     workers: u32 = 8,
     stop_timeout_s: u32 = 10,
@@ -369,7 +370,7 @@ const specs = [_]Spec{
     .{ .opt = .tokens, .group = .generation, .names = &.{ "-n", "--n-predict" }, .aliases = &.{"--tokens"}, .meta = "N", .help = "tokens to generate, default until the model stops" },
     .{ .opt = .max_thinking_tokens, .group = .generation, .names = &.{"--max-thinking-tokens"}, .meta = "N", .help = "close an open thought after N new tokens, default unlimited" },
     .{ .opt = .seq, .group = .generation, .names = &.{ "-c", "--ctx-size" }, .aliases = &.{"--seq"}, .meta = "N", .help = "attention window to reserve, default enough for the prompt and the tokens" },
-    .{ .opt = .chunk, .group = .generation, .names = &.{ "-b", "--batch-size" }, .aliases = &.{"--chunk"}, .meta = "N", .help = "prefill this many tokens per pass over the weights, default 64" },
+    .{ .opt = .chunk, .group = .generation, .names = &.{ "-b", "--batch-size" }, .aliases = &.{"--chunk"}, .meta = "N", .help = "prefill this many tokens per pass over the weights, default 64 for GLM and 256 for DeepSeek" },
     .{ .opt = .threads, .group = .generation, .names = &.{ "-t", "--threads" }, .meta = "N", .help = "worker threads for the matrix kernels, default half the cores on multi-node hosts" },
     .{ .opt = .seed, .group = .generation, .names = &.{ "-s", "--seed" }, .meta = "N", .help = "sampling seed, default a fresh one each run" },
 

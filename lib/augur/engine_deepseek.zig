@@ -7,18 +7,44 @@ const engine = @import("engine.zig");
 const deepseek = @import("deepseek.zig");
 const gemv = @import("gemv.zig");
 const loader = @import("deepseek_loader.zig");
-const low_bit = @import("host_low_bit.zig");
+const experts = @import("deepseek_experts.zig");
 const Context = @import("Context.zig").Context;
 const DeepseekConfig = @import("DeepseekConfig.zig").DeepseekConfig;
 
 const Allocator = std.mem.Allocator;
 
+/// Prompt tokens in one pass unless told otherwise.
+pub const default_width = 256;
+/// A token of a pass takes about 1 MiB.
+pub const max_width = 4096;
+
 pub const Deepseek = struct {
+    gpa: Allocator,
     /// What it points at must outlive every state.
     exec: Context,
     config: *const DeepseekConfig,
     model: *const loader.Model,
-    kernels: ?*const low_bit.Kernels = null,
+    kernels: ?*const experts.Kernels = null,
+    /// The most tokens in one pass.
+    width: u32 = default_width,
+    /// All states share it, because one pass runs at a time.
+    pass: ?deepseek.Pass = null,
+
+    pub fn deinit(self: *Deepseek) void {
+        if (self.pass) |*pass| pass.free();
+        self.pass = null;
+    }
+
+    /// The pass, with room for states of `window` positions. No other pass may run.
+    pub fn reserve(self: *Deepseek, window: usize) deepseek.Error!*deepseek.Pass {
+        if (self.pass == null or self.pass.?.window < window) {
+            const wider = try deepseek.Pass.alloc(self.gpa, &self.exec, self.config, self.width, window);
+            self.deinit();
+            self.pass = wider;
+            self.pass.?.kernels = self.kernels;
+        }
+        return &self.pass.?;
+    }
 
     pub fn interface(self: *Deepseek) engine.Engine {
         return .{
@@ -27,9 +53,9 @@ pub const Deepseek = struct {
             .info = .{
                 .vocab = self.config.vocab,
                 .context = self.config.context,
-                .chunk_width = 0,
+                .chunk_width = self.width,
                 .sampling = .{ .temperature = 1, .top_p = 1, .top_k = 0 },
-                .capabilities = .{ .rewind = true, .copy = true, .batch = false, .chunked = false, .speculate = false },
+                .capabilities = .{ .rewind = true, .copy = true, .batch = true, .chunked = true, .speculate = false },
             },
         };
     }
@@ -48,10 +74,10 @@ pub const Deepseek = struct {
 
     fn create(ptr: *anyopaque, gpa: Allocator, window: u32) engine.Error!*engine.State {
         const self = from(ptr);
+        _ = try self.reserve(window);
         const state = try gpa.create(deepseek.State);
         errdefer gpa.destroy(state);
-        state.* = try deepseek.State.alloc(gpa, &self.exec, self.config, window);
-        state.kernels = self.kernels;
+        state.* = try deepseek.State.alloc(gpa, self.config, window);
         return @ptrCast(state);
     }
 
@@ -71,23 +97,28 @@ pub const Deepseek = struct {
     }
 
     fn prefill(ptr: *anyopaque, state: *engine.State, ids: []const u32) engine.Error!void {
-        _ = try deepseek.prefill(stateOf(state), from(ptr).model, ids);
+        const self = from(ptr);
+        _ = try deepseek.prefill(&self.pass.?, stateOf(state), self.model, ids);
     }
 
     fn step(ptr: *anyopaque, state: *engine.State, token: u32) engine.Error!void {
-        _ = try deepseek.forward(stateOf(state), from(ptr).model, token);
+        const self = from(ptr);
+        _ = try deepseek.forward(&self.pass.?, stateOf(state), self.model, token);
     }
 
-    fn advance(_: *anyopaque, _: *engine.State, _: []const u32) engine.Error!void {
-        return error.Unsupported;
+    fn advance(ptr: *anyopaque, state: *engine.State, ids: []const u32) engine.Error!void {
+        const self = from(ptr);
+        return self.pass.?.advance(stateOf(state), self.model, ids);
     }
 
-    fn finish(_: *anyopaque, _: *engine.State) engine.Error!void {
-        return error.Unsupported;
+    fn finish(ptr: *anyopaque, state: *engine.State) engine.Error!void {
+        const self = from(ptr);
+        return self.pass.?.finish(&.{stateOf(state)}, self.model);
     }
 
-    fn stepBatch(_: *anyopaque, _: []const *engine.State, _: []const u32) engine.Error!void {
-        return error.Unsupported;
+    fn stepBatch(ptr: *anyopaque, states: []const *engine.State, tokens: []const u32) engine.Error!void {
+        const self = from(ptr);
+        return self.pass.?.step(@ptrCast(states), self.model, tokens);
     }
 
     fn stepDrafts(_: *anyopaque, _: *engine.State, _: u32, _: *@import("drafts.zig").Ask) engine.Error!void {

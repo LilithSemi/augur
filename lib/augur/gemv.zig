@@ -249,6 +249,23 @@ const Chunk = struct {
     }
 };
 
+/// The products of `f32` rows with several inputs, with the bits of `gemv`. Each row goes through
+/// the cache once. False when no host kernel takes the matrix.
+pub fn floatRows(exec: *const Context, outs: []const []f32, rows: []const u8, cols: usize, xs: []const []const f32) bool {
+    const host = hostKernels(exec) orelse return false;
+    if (cols == 0 or cols % 16 != 0) return false;
+    std.debug.assert(outs.len == xs.len);
+    for (outs) |out| @memset(out, 0);
+    for (0..rows.len / (4 * cols)) |r| {
+        var offset: usize = 0;
+        while (offset < cols) : (offset += tile) {
+            const width = @min(tile, cols - offset);
+            for (outs, xs) |out, x| out[r] += host.router.call(rows.ptr + (r * cols + offset) * 4, x.ptr + offset, @intCast(@as(usize, width) * 4));
+        }
+    }
+    return true;
+}
+
 /// out[r] = sum over c of weight[r][c] * x[c].
 ///
 /// The weight is a row major `rows` by `cols` matrix in `quant` format. `scratch` holds one
@@ -1646,9 +1663,7 @@ pub const QuantX = struct {
     /// High nibbles contribute 16*n. Seed with 8*sum(q) so the fixed-point dot has three
     /// fractional bits and no row correction.
     pub fn fillOffset(self: *QuantX, i: usize) void {
-        const eights: @Vector(16, i8) = @splat(8);
-        const lo = dotInto(@splat(0), eights, self.q[i * 32 ..][0..16].*);
-        self.offsets[i] = @reduce(.Add, dotInto(lo, eights, self.q[i * 32 + 16 ..][0..16].*));
+        self.offsets[i] = eightSums(self.q[i * 32 ..][0..32]);
     }
 
     /// Done once per matrix, then reused by every row, so its cost is amortized away.
@@ -1661,23 +1676,38 @@ pub const QuantX = struct {
     }
 
     pub inline fn fillBlock(self: *QuantX, b: usize, blk: *const [32]f32) void {
-        const i = b * 32;
-
-        const Vec = @Vector(4, f32);
-        var peak: Vec = @splat(0);
-        inline for (0..8) |k| peak = @max(peak, @abs(@as(Vec, blk[k * 4 ..][0..4].*)));
-        const amax = @reduce(.Max, peak);
-
-        const scale = amax / 127.0;
-        self.d[b] = scale;
-        const inv: f32 = if (scale > 0.0) 1.0 / scale else 0.0;
-        inline for (0..8) |k| {
-            const scaled = @as(Vec, blk[k * 4 ..][0..4].*) * @as(Vec, @splat(inv));
-            const q: @Vector(4, i8) = @intFromFloat(@round(scaled));
-            self.q[i + k * 4 ..][0..4].* = q;
-        }
+        roundBlock(self.q[b * 32 ..][0..32], &self.d[b], blk);
     }
 };
+
+inline fn roundBlock(q: *[32]i8, d: *f32, blk: *const [32]f32) void {
+    const Vec = @Vector(4, f32);
+    var peak: Vec = @splat(0);
+    inline for (0..8) |k| peak = @max(peak, @abs(@as(Vec, blk[k * 4 ..][0..4].*)));
+    const amax = @reduce(.Max, peak);
+
+    const scale = amax / 127.0;
+    d.* = scale;
+    const inv: f32 = if (scale > 0.0) 1.0 / scale else 0.0;
+    inline for (0..8) |k| {
+        const scaled = @as(Vec, blk[k * 4 ..][0..4].*) * @as(Vec, @splat(inv));
+        const rounded: @Vector(4, i8) = @intFromFloat(@round(scaled));
+        q[k * 4 ..][0..4].* = rounded;
+    }
+}
+
+/// The same as `QuantX.fill`, into the memory of the caller.
+pub fn roundInput(exec: *const Context, x: []const f32, q: []i8, d: []f32) void {
+    std.debug.assert(x.len == q.len and x.len == 32 * d.len);
+    if (hostKernels(exec)) |host| return host.quantize.call(x.ptr, q.ptr, d.ptr, d.len);
+    for (d, 0..) |*scale, b| roundBlock(q[32 * b ..][0..32], scale, x[32 * b ..][0..32]);
+}
+
+/// Eight times the sum of a group.
+pub fn eightSums(q: *const [32]i8) i32 {
+    const eights: @Vector(16, i8) = @splat(8);
+    return @reduce(.Add, dotInto(dotInto(@splat(0), eights, q[0..16].*), eights, q[16..32].*));
+}
 
 /// Project the first matrix on the device while workers process the rest.
 /// All outputs are disjoint and share the same quantized activation.
@@ -3144,6 +3174,136 @@ pub fn attentionScores(exec: *const Context, scores: []f32, query: []const f32, 
         scores[t] = sum * scale;
         t += 1;
     }
+}
+
+/// Sixteen keys side by side, so that one call scores them all. The scores have the bits of
+/// `attentionScores`.
+pub const KeyTile = struct {
+    data: [16 * max_cols]f32 = undefined,
+    cols: usize = 0,
+
+    pub const max_cols = 512;
+
+    /// Takes the first `count` rows of `keys`.
+    pub fn fill(self: *KeyTile, keys: []const f32, count: usize, cols: usize) void {
+        var rows: [16][*]const f32 = undefined;
+        for (rows[0..count], 0..) |*row, i| row.* = keys[i * cols ..][0..cols].ptr;
+        self.gather(rows[0..count], cols);
+    }
+
+    pub fn gather(self: *KeyTile, rows: []const [*]const f32, cols: usize) void {
+        std.debug.assert(rows.len <= 16 and cols <= max_cols and cols % 4 == 0);
+        self.cols = cols;
+        if (rows.len != 16) @memset(self.data[0 .. 16 * cols], 0);
+        const Quad = @Vector(4, f32);
+        var i: usize = 0;
+        while (i + 4 <= rows.len) : (i += 4) {
+            var j: usize = 0;
+            while (j < cols) : (j += 4) {
+                var r: [4]Quad = undefined;
+                inline for (&r, 0..) |*v, k| v.* = rows[i + k][j..][0..4].*;
+                const low = [2]Quad{ @shuffle(f32, r[0], r[1], [4]i32{ 0, -1, 1, -2 }), @shuffle(f32, r[2], r[3], [4]i32{ 0, -1, 1, -2 }) };
+                const high = [2]Quad{ @shuffle(f32, r[0], r[1], [4]i32{ 2, -3, 3, -4 }), @shuffle(f32, r[2], r[3], [4]i32{ 2, -3, 3, -4 }) };
+                inline for (.{ low, high }, 0..) |pair, k| {
+                    self.data[(j + 2 * k) * 16 + i ..][0..4].* = @shuffle(f32, pair[0], pair[1], [4]i32{ 0, 1, -1, -2 });
+                    self.data[(j + 2 * k + 1) * 16 + i ..][0..4].* = @shuffle(f32, pair[0], pair[1], [4]i32{ 2, 3, -3, -4 });
+                }
+            }
+        }
+        for (i..rows.len) |k| for (0..cols) |j| {
+            self.data[j * 16 + k] = rows[k][j];
+        };
+    }
+
+    pub fn scores(self: *const KeyTile, exec: *const Context, query: []const f32) @Vector(16, f32) {
+        std.debug.assert(query.len == self.cols);
+        var out: [16]f32 = undefined;
+        if (hostKernels(exec)) |host| {
+            host.scores16.call(query.ptr, &self.data, query.len, &out);
+            return out;
+        }
+        var sums: @Vector(16, f32) = @splat(0);
+        for (query, 0..) |q, j| sums += @as(@Vector(16, f32), @splat(q)) * @as(@Vector(16, f32), self.data[16 * j ..][0..16].*);
+        return sums;
+    }
+};
+
+/// `attentionScores` of every query for rows that stand anywhere. `out` is `[query][rows]`.
+pub fn scoreRows(exec: *const Context, out: []f32, queries: []const f32, rows: []const [*]const f32, cols: usize, scale: f32) void {
+    std.debug.assert(out.len == queries.len / cols * rows.len);
+    var tile_keys: KeyTile = .{};
+    var at: usize = 0;
+    while (at < rows.len) : (at += 16) {
+        const part = rows[at..@min(rows.len, at + 16)];
+        tile_keys.gather(part, cols);
+        for (0..queries.len / cols) |h| {
+            const got: [16]f32 = tile_keys.scores(exec, queries[h * cols ..][0..cols]);
+            for (out[h * rows.len + at ..][0..part.len], got[0..part.len]) |*o, v| o.* = v * scale;
+        }
+    }
+}
+
+/// `attentionValues` of every line of `probs` for rows that stand anywhere. `out` is
+/// `[line][cols]`.
+pub fn sumRows(exec: *const Context, out: []f32, probs: []const f32, rows: []const [*]const f32, cols: usize) void {
+    std.debug.assert(probs.len == out.len / cols * rows.len and cols <= KeyTile.max_cols);
+    @memset(out, 0);
+    const host = if (cols % 16 == 0) hostKernels(exec) else null;
+    var near: [4 * KeyTile.max_cols]f32 = undefined;
+    var at: usize = 0;
+    while (at < rows.len) : (at += 4) {
+        const part = rows[at..@min(rows.len, at + 4)];
+        for (part, 0..) |row, i| @memcpy(near[i * cols ..][0..cols], row[0..cols]);
+        for (0..out.len / cols) |h| {
+            const line = out[h * cols ..][0..cols];
+            const weights = probs[h * rows.len + at ..][0..part.len];
+            if (part.len == 4) if (host) |k| {
+                k.values.call(line.ptr, &near, weights.ptr, cols);
+                continue;
+            };
+            for (weights, 0..) |p, i| {
+                for (line, near[i * cols ..][0..cols]) |*acc, v| acc.* += p * v;
+            }
+        }
+    }
+}
+
+test "rows that stand anywhere give the scores and the sums of a whole cache" {
+    const a = std.testing.allocator;
+    var engine = try jit.Compute.initNamed(a, "native", 0);
+    defer engine.deinit();
+    if (engine.host == null) return error.SkipZigTest;
+    const exec: Context = .{ .compute = &engine };
+    const heads = 3;
+    const most = 37;
+    var rng = std.Random.DefaultPrng.init(91);
+    var queries: [heads * 512]f32 = undefined;
+    var cache: [most * 512]f32 = undefined;
+    for (&queries) |*v| v.* = rng.random().float(f32) - 0.5;
+    for (&cache) |*v| v.* = rng.random().float(f32) - 0.5;
+    const all: [most]bool = @splat(true);
+    for ([_]usize{ 32, 128, 512 }) |cols| for ([_]usize{ 1, 15, 16, 18, most }) |count| {
+        // The rows stand in reverse order in memory.
+        var mirrored: [most * 512]f32 = undefined;
+        var rows: [most][*]const f32 = undefined;
+        for (rows[0..count], 0..) |*row, i| {
+            const to = mirrored[(count - 1 - i) * cols ..][0..cols];
+            @memcpy(to, cache[i * cols ..][0..cols]);
+            row.* = to.ptr;
+        }
+        var scores: [heads * most]f32 = undefined;
+        scoreRows(&exec, scores[0 .. heads * count], queries[0 .. heads * cols], rows[0..count], cols, 0.3);
+        var sums: [heads * 512]f32 = undefined;
+        sumRows(&exec, sums[0 .. heads * cols], scores[0 .. heads * count], rows[0..count], cols);
+        for (0..heads) |h| {
+            var want: [most]f32 = undefined;
+            attentionScores(&exec, want[0..count], queries[h * cols ..][0..cols], &cache, all[0..count], 0.3);
+            try std.testing.expectEqualSlices(f32, want[0..count], scores[h * count ..][0..count]);
+            var line: [512]f32 = undefined;
+            attentionValues(&exec, line[0..cols], want[0..count], &cache);
+            try std.testing.expectEqualSlices(f32, line[0..cols], sums[h * cols ..][0..cols]);
+        }
+    };
 }
 
 test "interleaved attention scores preserve serial order, masked positions and tails" {

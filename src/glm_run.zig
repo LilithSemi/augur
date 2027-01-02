@@ -94,6 +94,11 @@ fn sayCache(io: std.Io, gpa: std.mem.Allocator, counts: ?glm_model.CacheCounts) 
 }
 
 /// Opens the model, applies the diagnostic switches and hands over to the mode.
+/// Prompt tokens per pass.
+fn chunkOf(args: Args) u32 {
+    return args.chunk orelse 64;
+}
+
 pub fn launch(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -131,7 +136,7 @@ pub fn launch(
         .resident_active = args.resident_active,
         .drafting = args.speculate or args.draft,
         // Speculation prefills through its own chunk, so the engine makes none for it.
-        .chunk = if (mode == .oneshot and (args.speculate or args.chunk <= 1)) 0 else args.chunk,
+        .chunk = if (mode == .oneshot and (args.speculate or chunkOf(args) <= 1)) 0 else chunkOf(args),
         .load_layers = !args.kernels and !args.bench,
     };
     var progress: Progress = .{ .io = io, .gpa = gpa, .options = &options, .workers = &workers };
@@ -313,7 +318,7 @@ fn oneshot(
         };
         const prefill_start = std.Io.Clock.Timestamp.now(io, clock);
         if (drafting) |*spec| {
-            var batch = if (args.chunk > 1) try augur.hybrid.Chunk.alloc(gpa, &state.exec, loaded.shape, loaded.weights, args.chunk) else null;
+            var batch = if (chunkOf(args) > 1) try augur.hybrid.Chunk.alloc(gpa, &state.exec, loaded.shape, loaded.weights, chunkOf(args)) else null;
             defer if (batch) |*chunk| chunk.free(gpa);
             try augur.speculate.prefill(&spec.head, state, prompt, loaded.shape, loaded.weights, loaded.mtp.?, if (batch) |*chunk| chunk else null);
         } else {

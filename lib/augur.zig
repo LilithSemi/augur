@@ -78,6 +78,7 @@ test {
     _ = deepseek;
     _ = deepseek_model;
     _ = @import("augur/host_low_bit.zig");
+    _ = @import("augur/host_four.zig");
     _ = @import("augur/deepseek_experts.zig");
     _ = @import("augur/deepseek_test.zig");
     _ = @import("augur/small_float.zig");

@@ -73,3 +73,25 @@ Many requests, also with a part of the CPU in use by other programs:
 | Work | Date | Tokens/s |
 | ---- | ---- | -------- |
 | 296 requests from a file, 16 at a time, 80 threads, `--cluster --dense-quant q8+head`, start and reading included | 2026-12-27 | 127 |
+
+### DeepSeek V4.1 Flash
+
+CPU only, the card is not used. Maya-XS IQ1_S checkpoint, 256 answer tokens, on 2027-01-01.
+Other programs also used the CPU during these runs (load average 30 to 80).
+
+One user, the middle of 3 or 4 different questions of each size:
+
+| Prompt | Reading | First token | Writing |
+| ------ | ------- | ----------- | ------- |
+| about 55 tokens | | 6.6 s | 3.1 |
+| about 890 tokens | 26 | 34 s | 4.4 |
+
+Four users, short prompts, the middle of 3 runs:
+
+| Users | First token | Tokens/s each | Tokens/s total |
+| ----- | ----------- | ------------- | -------------- |
+| 4 | 9.4 s | 2.6 | 9.5 |
+
+```sh
+augur serve MODEL.gguf --compute cpu -t 64 --slots 1
+```

@@ -223,6 +223,19 @@ pub const Pair = struct {
     }
 };
 
+/// Makes the first half of a pair for each residual, and reads the weights once for all of them.
+/// False when no host kernel takes the weights.
+pub fn projectSome(exec: *const Context, pairs: []Pair, residuals: []const []const f32, shape: Shape, weights: Weights) bool {
+    const cols = @as(usize, shape.streams) * shape.hidden;
+    const matrix = weights.fn_w;
+    if (shape.streams != 4 or matrix.quant != .f32 or matrix.data.len != 4 * 24 * cols) return false;
+    var outs: [8][]f32 = undefined;
+    for (pairs, outs[0..pairs.len]) |*pair, *out| out.* = &pair.mixes[0];
+    if (!gemv_mod.floatRows(exec, outs[0..pairs.len], matrix.data, cols, residuals)) return false;
+    for (pairs, residuals) |*pair, x| pair.sums[0] = gemv_mod.sumSquares(exec, x) orelse return false;
+    return true;
+}
+
 pub fn pre(exec: *const Context, state: *State, residual: []const f32, shape: Shape, weights: Weights) Error!void {
     return preProjected(exec, state, residual, shape, weights, null, 0);
 }

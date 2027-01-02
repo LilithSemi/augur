@@ -150,6 +150,12 @@ pub const Writer = struct {
         @memcpy(self.data.items[self.data.items.len - bytes.len ..], bytes);
     }
 
+    /// A tensor of `dims` in GGUF order with these bytes.
+    pub fn blocks(self: *Writer, name: []const u8, dims: []const u64, q: quant.QuantType, data: []const u8) !void {
+        try self.tensor(name, dims, q, 0);
+        @memcpy(self.data.items[self.data.items.len - data.len ..], data);
+    }
+
     /// A tensor of `dims` in GGUF order. `f32` tensors hold `fill` in every element, any
     /// other type holds a byte pattern that is never all zero.
     fn tensor(self: *Writer, name: []const u8, dims: []const u64, q: quant.QuantType, fill: f32) !void {
